@@ -1,0 +1,79 @@
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.8.0)
+
+Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
+
+Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
+
+## Key Features (`v2.8.0`)
+
+- **Autonomous Coding Agent (`Deepseek_MCP`)**: Workspace-bounded tool loop (`list_dir`, `find_files`, `grep_search`, `read_file`, `read_image`, `edit_file`, `write_file`, `delete_file`, `run_command`) with `full`, `edit`, and `read_only` modes.
+- **Interactive MCP App Live UI (`ui://deepseek/live.html` & `ui://deepseek/monitor.html`)**:
+  - Collapsed-by-default inline card per tool call (`DeepSeek MCP Agent worked for Xs >`) — strictly sandboxed per run.
+  - Real-time progress notifications (`Thinking Xs`, `Preparing tools Xs`, `Writing response Xs`) + live chronological feed.
+  - Human-readable **Thought TL;DR** isolated from the model's raw reasoning history.
+  - Clickable `#Lstart-Lend` file pills & `+N -M` diff pills opening directly in Antigravity's side pane (`com.google.antigravity/toggle-aux-pane`).
+  - Auto-hide scrollbars, Antigravity-native hover highlights, and bottom usage/cost breakdown (`model · effort · duration · steps · actions · files · tokens · cache% · $cost`).
+- **Dual-Mode Rule (`examples/deepseek-executor.md`)**: Auto-detects **Single Model Mode** (zero planner↔executor cold-cache miss, Safety Gate before destructive/ambiguous runs) and **Orchestrator Mode** (lean Plan Mode + pointer-based `exit_plan_mode` handoff), completely model-agnostic.
+- **Selective Enforcement Hook (`deepseek-gate-hook.mjs`)**: `PreToolUse` hook blocking native `edit_file`/`write_file` on project code and heavy `run_command` mutations (`git commit/push`, `gh`, `ssh`/`scp`, test/build runners) while allowing creative UI/UX edits (Hybrid UI/UX), read-only checks (`git status`/`diff`/`log`), `IsDaemon: true` servers, and explicit user bypass (`"run natively"` / `"pakai gemini aja"`).
+- **Context-Size Alert Hook (`context-alert-hook.mjs`)**: Non-intrusive `PreInvocation` hook warning once at `150K`, `250K`, and `350K` context tokens (**0 model tokens, 0 cache impact**).
+- **Compact Text Trace Default (`include_trace: false`)**: Keeps parent chat context lean by omitting verbose `OK` trace lines in text summaries (failed `ERR` steps are still listed; Live UI always shows 100% of steps).
+- **Fireworks Streaming & Hardening**:
+  - Primary model: `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast`
+  - Automatic fallback on `429`/`503`: `accounts/fireworks/models/deepseek-v4p1-flash-1214`
+  - Prefix cache affinity (`prompt_cache_key` + `x-session-affinity`), `</think>` & `<｜DSML｜` output hardening, repetition-loop recovery, atomic multi-edit (`edit_file.edits`) with near-match line hints, and persistent `session_id` history (`logs/sessions.json`).
+  - Structured JSONL telemetry logger (`logger.mjs`) + CLI/MCP audit tool (`npm run logs` / `inspect_fireworks_logs`).
+
+## Tools
+
+| Tool | Visibility | Purpose |
+| --- | --- | --- |
+| `Deepseek_MCP` | Eager | Autonomous workspace-bounded coding agent (`full`, `edit`, `read_only`) with `context_files` preloading, vision `images`, `session_id`, and Live MCP App UI. |
+| `ask_deepseek` | Eager | Direct SSE chat/Q&A/vision prompt with optional `system_prompt`, `session_id`, and `include_reasoning`. |
+| `deepseek_live_monitor` | Lazy / Pane | Opens the side-pane / global live monitor for recent DeepSeek runs. |
+| `inspect_fireworks_logs` | Lazy | Summarizes local Fireworks DeepSeek + Antigravity Gemini JSONL usage, cache hit %, latency, errors, and cost. |
+| `list_fireworks_models` | Lazy | Lists available models from the configured Fireworks endpoint. |
+| `reset_session` | Lazy | Clears stored conversation history for a `session_id`. |
+
+## Quick Start
+
+1. **Clone & install dependencies** (Node.js 20+ recommended):
+   ```bash
+   git clone https://github.com/snappysloppywuggy/deepseek-mcp.git
+   cd deepseek-mcp
+   npm install
+   npm run build:ui
+   ```
+2. **Register the MCP server** in `~/.gemini/config/mcp_config.json` using [examples/mcp_config.example.json](examples/mcp_config.example.json) and add your `FIREWORKS_API_KEY`.
+3. **(Optional) Install global rule, subagent, and hooks**:
+   - Copy [examples/deepseek-executor.md](examples/deepseek-executor.md) → `~/.gemini/config/rules/deepseek-executor.md`
+   - Copy [examples/deepseek-fireworks.md](examples/deepseek-fireworks.md) → `~/.gemini/config/agents/deepseek-fireworks.md`
+   - Merge [examples/hooks.example.json](examples/hooks.example.json) → `~/.gemini/config/hooks.json` (replace `<PATH_TO_NODE>` and `<PATH_TO_REPO>`)
+4. **Restart Antigravity** (or reload MCP servers via **Plugins > Installed > MCP Servers** / `/mcp`).
+
+## Environment Variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `FIREWORKS_API_KEY` | *(required)* | Your Fireworks AI API key. |
+| `FIREWORKS_BASE_URL` | `https://api.fireworks.ai/inference/v1` | Fireworks OpenAI-compatible inference base URL. |
+| `FIREWORKS_MODEL` | `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` | Primary Fireworks model/router ID. |
+| `FIREWORKS_FALLBACK_MODEL` | `accounts/fireworks/models/deepseek-v4p1-flash-1214` | Fallback model on HTTP `429`/`503`. |
+| `FIREWORKS_REASONING_EFFORT` | `high` | Default effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `FIREWORKS_MAX_TOKENS` | `32768` | Default completion cap (auto-floors to `65536` for `max`). |
+| `FIREWORKS_MAX_STEPS` | `100` | Default max tool-loop steps (cap `250`). |
+| `FIREWORKS_TIMEOUT_MS` | `180000` | Per-request API timeout in milliseconds. |
+
+## Security & Privacy Guardrails
+
+- All file operations and shell `cwd` are canonicalized via `realpath` and strictly confined inside `workspace_dir` (blocks `..`, cross-drive paths, and symlink/junction escapes).
+- Access to `~/.gemini/config/` (including `mcp_config.json`) is blocked.
+- Automatic secret redaction strips private keys, `fw_...` keys, GitHub tokens, `sk-...` keys, AWS keys, and `Bearer` tokens across commands, preloaded files, diffs, thought summaries, and JSONL logs.
+- Destructive host-level command patterns (`rm -rf /`, `format`, `shutdown`, `diskpart`, `bcdedit`, etc.) are rejected.
+
+## CLI Log Audit
+
+```bash
+npm run logs
+# or filter by days / workspace:
+node analyze-logs.mjs --days 7 --limit 20 --workspace myproj
+```

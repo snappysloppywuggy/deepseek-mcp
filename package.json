@@ -1,0 +1,18 @@
+{
+  "name": "fireworks-mcp",
+  "version": "2.8.0",
+  "description": "Local MCP stdio server + Live MCP App UI for Fireworks AI (DeepSeek v4.1 Flash 1214)",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node server.mjs",
+    "logs": "node analyze-logs.mjs",
+    "build:ui": "node scripts/build-ui.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

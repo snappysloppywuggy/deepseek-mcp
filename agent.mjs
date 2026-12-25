@@ -1,0 +1,1104 @@
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import {
+  callFireworksChatStream,
+  detectRawDsmlLeak,
+  detectRepetitionLoop,
+  resolveMaxTokens,
+  cleanThoughtTldr,
+  estimateFireworksCost,
+  needsLlmThoughtSummary,
+  resolveSampling,
+  sanitizeContent,
+  summarizeThoughtText,
+} from "./fireworks.mjs";
+import { logEvent } from "./logger.mjs";
+import {
+  appendLiveDelta,
+  finishLiveRun,
+  finishLiveToolCall,
+  getLiveRunSnapshot,
+  markLiveStepDone,
+  setLiveAction,
+  setLiveStepThinkingSummary,
+  startLiveRun,
+  startLiveStep,
+  startLiveToolCall,
+  updateLiveUsage,
+} from "./live-state.mjs";
+import { getAgentHistory, resetAgentSession, saveAgentTurn } from "./sessions.mjs";
+import {
+  buildMultimodalUserContent,
+  canonicalizeWorkspaceRoot,
+  executeWorkspaceTool,
+  getToolDefinitions,
+  isReadOnlyTool,
+  preloadContextFiles,
+  redactCommandSecrets,
+} from "./tools.mjs";
+
+const MAX_RECOVERY_RETRIES = 2;
+const CONTEXT_WARNING_TOKENS = 250000;
+
+export { resetAgentSession };
+
+function getGitDiffStat(workspaceRoot) {
+  try {
+    const out = execFileSync("git", ["diff", "--stat"], {
+      cwd: workspaceRoot,
+      timeout: 3000,
+      windowsHide: true,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const trimmed = (out || "").trim();
+    if (!trimmed) {
+      return "";
+    }
+    const lines = trimmed.split(/\r?\n/).slice(0, 25);
+    const joined = lines.join("\n");
+    return joined.length > 1500 ? `${joined.slice(0, 1500)}...` : joined;
+  } catch {
+    return "";
+  }
+}
+
+function buildAgentSystemPrompt(workspaceRoot, mode, maxSteps, extraSystemPrompt) {
+  const osNote =
+    process.platform === "win32"
+      ? "Windows (shell tool runs Windows PowerShell 5.1 — use ';' instead of '&&', avoid POSIX-only flags like 'rm -rf' or 'head -n')."
+      : `${process.platform} (shell tool runs /bin/sh).`;
+
+  const modeNote =
+    mode === "read_only"
+      ? "READ-ONLY mode: you may ONLY inspect files and images (list_dir, find_files, grep_search, read_file, read_image). Do not claim to have edited files or run commands."
+      : mode === "edit"
+        ? "EDIT mode: you may inspect, create, edit, and delete files inside the workspace, but shell commands (run_command) are disabled."
+        : "FULL mode: you may inspect, create, edit, delete files inside the workspace, inspect images with read_image, and execute shell commands via run_command to build/test/verify your work.";
+
+  const lines = [
+    "You are the Executor agent powered by DeepSeek V4.1 Flash 1214 (Ultrafast), carrying out concrete engineering plans and delegated tasks handed off by an Orchestrator (Planner).",
+    `Workspace root: ${workspaceRoot}`,
+    `OS/Shell: ${osNote}`,
+    `Mode: ${modeNote}`,
+    `Step budget: ${maxSteps} reasoning/tool-call steps.`,
+    "",
+    "Operating guidelines:",
+    "1. Execute the Orchestrator's plan, scope, and negative boundaries strictly. Follow the caller's architectural decisions—do not improvise beyond the plan, and if asked to draft or edit prompts, docs, or specs, produce ONLY those outputs (never execute or implement what they describe unless explicitly instructed).",
+    "2. Inspect the workspace using list_dir, find_files, grep_search, or read_file before editing—EXCEPT files/line ranges already provided under PRELOADED WORKSPACE CONTEXT below (use those directly; do NOT re-read already-preloaded line ranges).",
+    "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
+    "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
+    "5. Batch independent read-only inspections in parallel tool calls to minimize round trips.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. During debugging/iteration, run fast targeted tests (single file/test case) first, and run slow full test suites once at the end after fixes stabilize. Fix any failures before finishing.",
+    "7. Prefer concrete action and verification over prolonged deliberation. Once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep reasoning focused and final responses concise.",
+    "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
+    "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
+    "10. Anti-drift guardrails: follow UI tokens/classes/layout from the plan literally (never invent unrequested gradients, shadows, borders, or decorative cards); copy user-facing microcopy verbatim; never weaken auth/validation/security checks, alter financial/tax formulas, run destructive DB/infra commands, rename public API contracts, or add new dependencies unless explicitly specified in the plan.",
+  ];
+
+  if (extraSystemPrompt && extraSystemPrompt.trim().length > 0) {
+    lines.push("", "Additional instructions from caller:", extraSystemPrompt.trim());
+  }
+
+  return lines.join("\n");
+}
+
+function parseRawArgs(rawArgs) {
+  if (typeof rawArgs === "string" && rawArgs.trim()) {
+    try {
+      return JSON.parse(rawArgs);
+    } catch {
+      return {};
+    }
+  }
+  return rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+}
+
+function shortBase(p) {
+  const s = typeof p === "string" ? p.trim().replace(/\\/g, "/") : "";
+  if (!s || s === ".") return ".";
+  return path.posix.basename(s.replace(/\/+$/, "")) || s;
+}
+
+function shortPath(p) {
+  const s = typeof p === "string" ? p.trim().replace(/\\/g, "/") : ".";
+  return s.length > 42 ? `…${s.slice(s.length - 41)}` : s;
+}
+
+function shortCmd(cmd) {
+  const s = typeof cmd === "string" ? cmd.replace(/\s+/g, " ").trim() : "";
+  return s.length > 48 ? `${s.slice(0, 48)}...` : s;
+}
+
+function buildHeuristicThoughtTldr(reasoning, actionLabels = []) {
+  const redacted = redactCommandSecrets(String(reasoning || ""));
+  const noCode = redacted.replace(/```[\s\S]*?```/g, " ");
+  const rawLines = noCode.split(/\r?\n/);
+  const codeLineRe =
+    /^\s*(export\s+|import\s+|const\s+|let\s+|var\s+|function\s+|return\s+|if\s*\(|for\s*\(|while\s*\(|class\s+|switch\s*\(|case\s+|try\s*\{|catch\s*\(|[\{\}\[\]\(\);]|\/\/)/;
+  const proseLines = [];
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (/^\s*Step\s+\d+[^:]*:\s*$/.test(trimmed)) continue;
+    if (codeLineRe.test(trimmed)) continue;
+    if (trimmed.includes("=>") || trimmed.includes("===") || trimmed.includes("!==") || trimmed.includes("&&") || trimmed.includes("||")) {
+      continue;
+    }
+    proseLines.push(trimmed.replace(/^Step\s+\d+[^:]*:\s*/i, ""));
+  }
+  const collapsed = proseLines.join(" ").replace(/\s+/g, " ").trim();
+  const sentences = collapsed.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length >= 12);
+  let out = "";
+  for (const s of sentences) {
+    const next = out ? `${out} ${s}` : s;
+    if (next.length > 280) break;
+    out = next;
+    if (out.split(/(?<=[.!?])\s+/).length >= 2) break;
+  }
+  if (!out && collapsed.length >= 25) {
+    out = collapsed.slice(0, 280);
+  }
+  out = cleanThoughtTldr(out);
+  if (out.length < 25) {
+    if (Array.isArray(actionLabels) && actionLabels.length > 0) {
+      out = `Preparing next actions: ${actionLabels.slice(0, 4).join(", ")}.`;
+    } else {
+      out = "Reviewing context and preparing the next step.";
+    }
+  }
+  return out.length > 300 ? `${out.slice(0, 297)}...` : out;
+}
+
+function formatToolStartLabel(name, rawArgs) {
+  const obj = parseRawArgs(rawArgs);
+  switch (name) {
+    case "read_file": {
+      const range = obj.start_line
+        ? obj.end_line
+          ? ` #L${obj.start_line}-${obj.end_line}`
+          : ` #L${obj.start_line}+`
+        : "";
+      return `Analyzing ${shortBase(obj.path)}${range}`;
+    }
+    case "edit_file":
+      return `Editing ${shortBase(obj.path)}`;
+    case "write_file":
+      return `Writing ${shortBase(obj.path)}`;
+    case "delete_file":
+      return `Deleting ${shortBase(obj.path)}`;
+    case "grep_search":
+      return `Searching "${String(obj.pattern || "").slice(0, 32)}" in ${shortPath(obj.path || ".")}`;
+    case "find_files":
+      return `Finding ${String(obj.pattern || "*").slice(0, 32)} in ${shortPath(obj.path || ".")}`;
+    case "list_dir":
+      return `Listing ${shortPath(obj.path || ".")}`;
+    case "read_image":
+      return `Inspecting ${shortBase(obj.path)}`;
+    case "run_command":
+      return `Running ${shortCmd(obj.command || "")}`;
+    default:
+      return `Calling ${name}`;
+  }
+}
+
+function formatToolDoneLabel(name, rawArgs, toolRes) {
+  const obj = parseRawArgs(rawArgs);
+  const m = toolRes?.meta;
+  switch (name) {
+    case "read_file":
+      if (m) return `Analyzed ${m.file} #L${m.startLine}-${m.endLine}`;
+      return `Analyzed ${shortBase(obj.path)}`;
+    case "edit_file":
+      if (!toolRes?.ok) return `Edit failed ${shortBase(obj.path)}`;
+      if (m) return `Edited ${m.file} +${m.added} -${m.removed}`;
+      return `Edited ${shortBase(obj.path)}`;
+    case "write_file":
+      if (!toolRes?.ok) return `Write failed ${shortBase(obj.path)}`;
+      if (m?.kind === "created") return `Created ${m.file}`;
+      if (m) return `Edited ${m.file} +${m.added} -${m.removed}`;
+      return `Created ${shortBase(obj.path)}`;
+    case "delete_file":
+      if (!toolRes?.ok) return `Delete failed ${shortBase(obj.path)}`;
+      return `Deleted ${m?.file || shortBase(obj.path)}`;
+    case "grep_search":
+      if (m) return `Searched "${m.pattern.slice(0, 32)}" (${m.matches} hits)`;
+      return `Searched "${String(obj.pattern || "").slice(0, 32)}"`;
+    case "find_files":
+      if (m) return `Found ${m.matches} files (${m.pattern.slice(0, 32)})`;
+      return `Found files (${String(obj.pattern || "*").slice(0, 32)})`;
+    case "list_dir":
+      if (m) return `Listed ${shortPath(m.path)} (${m.entries} items)`;
+      return `Listed ${shortPath(obj.path || ".")}`;
+    case "read_image":
+      return `Inspected ${m?.file || shortBase(obj.path)}`;
+    case "run_command": {
+      const cmd = shortCmd(m?.command || obj.command || "");
+      return toolRes?.ok ? `Ran ${cmd}` : `Ran ${cmd} (exit ${m?.exitCode ?? "err"})`;
+    }
+    default:
+      return toolRes?.ok ? `Done ${name}` : `Failed ${name}`;
+  }
+}
+
+function summarizeToolArgs(name, rawArgs) {
+  let obj = {};
+  if (typeof rawArgs === "string" && rawArgs.trim()) {
+    try {
+      obj = JSON.parse(rawArgs);
+    } catch {
+      return rawArgs.slice(0, 80);
+    }
+  } else if (rawArgs && typeof rawArgs === "object") {
+    obj = rawArgs;
+  }
+
+  switch (name) {
+    case "list_dir":
+      return `path=${obj.path ?? "."}`;
+    case "find_files":
+      return `pattern=${obj.pattern ?? "*"} path=${obj.path ?? "."}`;
+    case "grep_search":
+      return `pattern=${JSON.stringify(obj.pattern ?? "")} path=${obj.path ?? "."}`;
+    case "read_file":
+      return `${obj.path ?? ""}${obj.start_line ? `:${obj.start_line}` : ""}`;
+    case "read_image":
+      return `${obj.path ?? ""}${obj.detail ? ` (detail=${obj.detail})` : ""}`;
+    case "edit_file":
+    case "write_file":
+    case "delete_file":
+      return `${obj.path ?? ""}`;
+    case "run_command": {
+      const cmd = typeof obj.command === "string" ? obj.command.replace(/\s+/g, " ").trim() : "";
+      return cmd.length > 90 ? `${cmd.slice(0, 90)}...` : cmd;
+    }
+    default:
+      return "";
+  }
+}
+
+function accumulateUsage(totals, usage, resolvedModel = "") {
+  totals.apiCalls += 1;
+  if (!usage || typeof usage !== "object") {
+    return;
+  }
+  if (typeof usage.prompt_tokens === "number") {
+    totals.promptTokens += usage.prompt_tokens;
+    if (usage.prompt_tokens > totals.peakPromptTokens) {
+      totals.peakPromptTokens = usage.prompt_tokens;
+    }
+  }
+  if (typeof usage.prompt_tokens_details?.cached_tokens === "number") {
+    totals.cachedTokens += usage.prompt_tokens_details.cached_tokens;
+  }
+  if (typeof usage.completion_tokens === "number") {
+    totals.completionTokens += usage.completion_tokens;
+  }
+  if (typeof usage.completion_tokens_details?.reasoning_tokens === "number") {
+    totals.reasoningTokens += usage.completion_tokens_details.reasoning_tokens;
+  }
+  if (typeof usage.cost === "number" && Number.isFinite(usage.cost) && usage.cost >= 0) {
+    totals.cost += usage.cost;
+  } else {
+    totals.cost += estimateFireworksCost(resolvedModel, usage);
+  }
+}
+
+function formatRunSummary({
+  status,
+  workspaceRoot,
+  mode,
+  stepsUsed,
+  maxSteps,
+  tracker,
+  trace,
+  includeTrace,
+  resolvedModel,
+  reasoningEffort,
+  usageTotals,
+  fallbackUsed,
+  recoveryRetries,
+  gitDiffStat,
+}) {
+  const modified = [...tracker.modified].sort();
+  const created = [...tracker.created].sort();
+  const deleted = [...tracker.deleted].sort();
+
+  const fallbackTag = fallbackUsed ? " (fallback to standard)" : "";
+  const recoveryTag = recoveryRetries > 0 ? ` | recoveries=${recoveryRetries}` : "";
+
+  const errEntries = Array.isArray(trace) ? trace.filter((e) => !e.ok) : [];
+  const errTag = errEntries.length > 0 ? `, ${errEntries.length} err` : ", 0 errors";
+
+  const lines = [
+    "### DeepSeek Agent Run Summary",
+    `- Status: ${status}`,
+    `- Workspace: ${workspaceRoot}`,
+    `- Mode: ${mode}`,
+    `- Steps: ${stepsUsed}/${maxSteps} (${trace.length} actions${errTag})`,
+    `- Files created: ${created.length ? created.join(", ") : "none"}`,
+    `- Files modified: ${modified.length ? modified.join(", ") : "none"}`,
+    `- Files deleted: ${deleted.length ? deleted.join(", ") : "none"}`,
+    `- Usage: model=${resolvedModel}${fallbackTag} | reasoning=${reasoningEffort} | calls=${usageTotals.apiCalls}${recoveryTag} | tokens=${usageTotals.promptTokens}/${usageTotals.completionTokens} (${usageTotals.reasoningTokens} reasoning) | cached=${usageTotals.cachedTokens} | cost=$${usageTotals.cost.toFixed(6)}`,
+  ];
+
+  if (usageTotals.peakPromptTokens >= CONTEXT_WARNING_TOKENS) {
+    lines.push(
+      `- Context Warning: Peak prompt reached ${usageTotals.peakPromptTokens} tokens (~250K+). Consider starting a fresh session_id to avoid long-context degradation.`
+    );
+  }
+
+  if (gitDiffStat && created.length + modified.length + deleted.length > 0) {
+    lines.push("", "#### Git Diff Stat", "```text", gitDiffStat, "```");
+  }
+
+  if (includeTrace && trace.length > 0) {
+    lines.push("", "#### Tool Trace");
+    for (const entry of trace) {
+      const icon = entry.ok ? "OK" : "ERR";
+      lines.push(`- [step ${entry.step}] ${icon} \`${entry.tool}\` ${entry.summary}`);
+    }
+  } else if (errEntries.length > 0) {
+    lines.push("", `#### Tool Errors (${errEntries.length} of ${trace.length} actions)`);
+    for (const entry of errEntries.slice(0, 20)) {
+      lines.push(`- [step ${entry.step}] ERR \`${entry.tool}\` ${entry.summary}`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export async function runDeepseekAgent({
+  baseUrl,
+  apiKey,
+  timeoutMs,
+  model,
+  fallbackModel = null,
+  reasoningEffort = "high",
+  defaultMaxTokens = 32768,
+  maxTokens,
+  temperature,
+  topP,
+  task,
+  contextFiles = null,
+  images = null,
+  imageDetail = null,
+  workspaceDir,
+  mode = "full",
+  sessionId = null,
+  systemPrompt = null,
+  maxSteps = 100,
+  includeTrace = false,
+  onProgress = null,
+  returnObject = false,
+}) {
+  if (!apiKey) {
+    throw new Error("FIREWORKS_API_KEY is not set. Add it under env in your Antigravity mcp_config.json.");
+  }
+  if (typeof task !== "string" || task.trim().length === 0) {
+    throw new Error("Parameter 'task' is required and must be a non-empty string.");
+  }
+
+  const validModes = new Set(["full", "edit", "read_only"]);
+  const resolvedMode = validModes.has(mode) ? mode : "full";
+  const clampedMaxSteps = Math.max(1, Math.min(250, Number.isInteger(maxSteps) ? maxSteps : 100));
+  const workspaceRoot = canonicalizeWorkspaceRoot(workspaceDir);
+  const preloaded = preloadContextFiles(workspaceRoot, contextFiles);
+
+  const sampling = resolveSampling({ reasoningEffort, temperature, topP });
+  const resolvedMaxTokens = resolveMaxTokens({
+    requestedMaxTokens: maxTokens,
+    defaultMaxTokens,
+    reasoningEffort,
+  });
+  const cacheKey = sessionId ? `agent-${sessionId}` : `agent-run-${randomUUID().slice(0, 12)}`;
+  const runId = randomUUID().slice(0, 12);
+  const runStartMs = Date.now();
+
+  logEvent("run_start", {
+    run_id: runId,
+    tool: "Deepseek_MCP",
+    workspace_dir: workspaceRoot,
+    mode: resolvedMode,
+    session_id: sessionId,
+    model,
+    reasoning_effort: reasoningEffort,
+    has_images: Array.isArray(images) && images.length > 0,
+    preloaded_files_count: preloaded.loadedCount,
+    task_preview: task,
+  });
+
+  startLiveRun({
+    runId,
+    task,
+    workspaceDir: workspaceRoot,
+    mode: resolvedMode,
+    sessionId,
+    model,
+    reasoningEffort,
+    maxSteps: clampedMaxSteps,
+  });
+
+  // Keep system prompt and tools array 100% static across the entire run for prefix caching
+  const tools = getToolDefinitions(resolvedMode);
+  const tracker = {
+    created: new Set(),
+    modified: new Set(),
+    deleted: new Set(),
+  };
+  const ctx = {
+    workspaceRoot,
+    mode: resolvedMode,
+    tracker,
+  };
+
+  const trace = [];
+  const usageTotals = {
+    apiCalls: 0,
+    promptTokens: 0,
+    cachedTokens: 0,
+    peakPromptTokens: 0,
+    completionTokens: 0,
+    reasoningTokens: 0,
+    cost: 0,
+    summaryCalls: 0,
+    summaryCost: 0,
+  };
+
+  const effectiveTask = preloaded.text ? `${task}\n\n${preloaded.text}` : task;
+  const userPayload = buildMultimodalUserContent(effectiveTask, images, {
+    workspaceRoot,
+    allowOutsideWorkspace: true,
+    imageDetail,
+  });
+  let storedTaskText =
+    userPayload.labels.length > 0
+      ? `${task}\n[attached ${userPayload.labels.length} image(s): ${userPayload.labels.join(", ")}]`
+      : task;
+  if (preloaded.loadedCount > 0) {
+    storedTaskText += `\n[preloaded ${preloaded.loadedCount} file(s): ${preloaded.labels.join(", ")}]`;
+  }
+
+  const messages = [
+    {
+      role: "system",
+      content: buildAgentSystemPrompt(workspaceRoot, resolvedMode, clampedMaxSteps, systemPrompt),
+    },
+  ];
+  if (sessionId) {
+    messages.push(...getAgentHistory(sessionId));
+  }
+  messages.push({ role: "user", content: userPayload.content });
+
+  let resolvedModel = model;
+  let finalText = "";
+  let status = "max_steps_reached";
+  let stepsUsed = 0;
+  let fallbackUsed = false;
+  let recoveryRetries = 0;
+  let transientRecoveryHint = null;
+  let lastBatchSig = null;
+  let identicalBatchStreak = 0;
+  let budgetNoticeSent = false;
+
+  const MAX_SUMMARY_CONCURRENCY = 2;
+  const MAX_LLM_SUMMARIES = 50;
+  let activeSummaries = 0;
+  let llmSummaryCount = 0;
+  const summaryQueue = [];
+  const pendingSummaryPromises = [];
+
+  const pumpSummaryQueue = () => {
+    while (activeSummaries < MAX_SUMMARY_CONCURRENCY && summaryQueue.length > 0) {
+      const job = summaryQueue.shift();
+      activeSummaries += 1;
+      const p = job()
+        .catch(() => {})
+        .finally(() => {
+          activeSummaries -= 1;
+          pumpSummaryQueue();
+        });
+      pendingSummaryPromises.push(p);
+    }
+  };
+
+  const enqueueThoughtSummary = (stepNum, reasoningText, actionLabels, instantTldr = "") => {
+    if (!needsLlmThoughtSummary(reasoningText, instantTldr)) return;
+    if (llmSummaryCount >= MAX_LLM_SUMMARIES) return;
+    llmSummaryCount += 1;
+    const redactedReasoning = redactCommandSecrets(reasoningText);
+    const targetModel = resolvedModel || model;
+    summaryQueue.push(async () => {
+      const sumRes = await summarizeThoughtText({
+        baseUrl,
+        apiKey,
+        model: targetModel,
+        reasoning: redactedReasoning,
+        actionLabels,
+        timeoutMs: 8000,
+      });
+      if (sumRes?.text) {
+        setLiveStepThinkingSummary(runId, stepNum, sumRes.text);
+      }
+      if (sumRes) {
+        usageTotals.summaryCalls += 1;
+        if (typeof sumRes.cost === "number" && sumRes.cost > 0) {
+          usageTotals.summaryCost += sumRes.cost;
+          usageTotals.cost += sumRes.cost;
+          updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
+        }
+      }
+    });
+    pumpSummaryQueue();
+  };
+
+  const emitProgress = (progress, message) => {
+    if (typeof onProgress === "function") {
+      try {
+        onProgress({ progress, total: clampedMaxSteps, message });
+      } catch {
+        // ignore progress callback errors
+      }
+    }
+  };
+
+  const formatPhaseElapsed = (phase, sec) =>
+    phase === "thinking"
+      ? `Thinking ${sec}s`
+      : phase === "tool_calls"
+        ? `Preparing tools ${sec}s`
+        : `Writing response ${sec}s`;
+
+  const fmtHeader = (step, action) => `(step ${step}/${clampedMaxSteps}): ${action}`;
+
+  try {
+    for (let step = 1; step <= clampedMaxSteps; step += 1) {
+      stepsUsed = step;
+      const stepStartMs = Date.now();
+      startLiveStep(runId, step);
+      setLiveAction(runId, "Thinking");
+      emitProgress(step, fmtHeader(step, "Thinking"));
+
+      const outgoingMessages = transientRecoveryHint
+        ? [...messages, { role: "user", content: transientRecoveryHint }]
+        : messages;
+      transientRecoveryHint = null;
+
+      const payload = {
+        model,
+        messages: outgoingMessages,
+        tools,
+        parallel_tool_calls: true,
+        temperature: sampling.temperature,
+        max_tokens: resolvedMaxTokens,
+        reasoning_effort: reasoningEffort,
+      };
+      if (sampling.top_p !== undefined) {
+        payload.top_p = sampling.top_p;
+      }
+
+      let livePhase = "thinking";
+      let lastTickSec = 0;
+      const elapsedTimer = setInterval(() => {
+        const sec = Math.max(1, Math.floor((Date.now() - stepStartMs) / 1000));
+        if (sec === lastTickSec) return;
+        lastTickSec = sec;
+        const act = formatPhaseElapsed(livePhase, sec);
+        setLiveAction(runId, act);
+        emitProgress(step, fmtHeader(step, act));
+      }, 1000);
+      let res;
+      try {
+        res = await callFireworksChatStream({
+          baseUrl,
+          apiKey,
+          timeoutMs,
+          payload,
+          cacheKey,
+          fallbackModel,
+          onHeartbeat: ({ phase }) => {
+            livePhase = phase;
+          },
+          onDelta: (d) => {
+            if (d?.type === "reasoning") livePhase = "thinking";
+            else if (d?.type === "tool_call_delta") livePhase = "tool_calls";
+            else if (d?.type === "content") livePhase = "writing";
+            appendLiveDelta(runId, step, d);
+          },
+        });
+      } finally {
+        clearInterval(elapsedTimer);
+      }
+
+      const thoughtMs = res.latencyMs || (Date.now() - stepStartMs);
+      resolvedModel = res.model || resolvedModel;
+      if (res.fallbackUsed) {
+        fallbackUsed = true;
+      }
+      accumulateUsage(usageTotals, res.usage, resolvedModel);
+      updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
+
+      const finishReason = res.finish_reason;
+      const toolCalls = Array.isArray(res.message?.tool_calls) ? res.message.tool_calls : [];
+      const sanitized = sanitizeContent(res.message?.content, res.message?.reasoning_content);
+      const content = sanitized.content;
+      const reasoningContent = sanitized.reasoning;
+      if (reasoningContent.length > 0) {
+        const thoughtSec = Math.max(1, Math.round(thoughtMs / 1000));
+        const act = `Thought ${thoughtSec}s`;
+        setLiveAction(runId, act);
+        emitProgress(step, fmtHeader(step, act));
+      }
+      const dsmlLeak = toolCalls.length === 0 && detectRawDsmlLeak(content);
+      const loopDetected =
+        toolCalls.length === 0 &&
+        (detectRepetitionLoop(reasoningContent) || detectRepetitionLoop(content));
+
+      logEvent("llm_step", {
+        run_id: runId,
+        tool: "Deepseek_MCP",
+        step,
+        model_requested: model,
+        model_used: resolvedModel,
+        fallback_used: Boolean(res.fallbackUsed),
+        http_retries: res.httpRetries ?? 0,
+        latency_ms: res.latencyMs ?? 0,
+        finish_reason: finishReason,
+        prompt_tokens: res.usage?.prompt_tokens ?? 0,
+        cached_tokens: res.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+        completion_tokens: res.usage?.completion_tokens ?? 0,
+        reasoning_tokens: res.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
+        cost: res.usage?.cost ?? 0,
+        tool_calls_count: toolCalls.length,
+        think_leak: sanitized.strippedThinkLeak,
+        dsml_leak: dsmlLeak,
+        loop_detected: loopDetected,
+      });
+
+      if (toolCalls.length > 0) {
+        const batchSig = toolCalls
+          .map((tc) => `${tc?.function?.name || ""}:${tc?.function?.arguments ?? "{}"}`)
+          .join("|");
+        if (batchSig === lastBatchSig) {
+          identicalBatchStreak += 1;
+        } else {
+          lastBatchSig = batchSig;
+          identicalBatchStreak = 1;
+        }
+
+        if (identicalBatchStreak >= 4) {
+          const reason = "identical tool-call batch repeated 4 consecutive times";
+          console.error(`[fireworks-mcp] agent step ${step} circuit breaker: ${reason}`);
+          logEvent("recovery", {
+            run_id: runId,
+            step,
+            retry_num: recoveryRetries + 1,
+            reason,
+          });
+          if (recoveryRetries < MAX_RECOVERY_RETRIES && step < clampedMaxSteps) {
+            recoveryRetries += 1;
+            identicalBatchStreak = 0;
+            lastBatchSig = null;
+            emitProgress(
+              step,
+              fmtHeader(step, `Circuit breaker retry ${recoveryRetries}/${MAX_RECOVERY_RETRIES}`)
+            );
+            transientRecoveryHint =
+              "You repeated the exact same tool call 4 consecutive times. Stop repeating that call—try a different approach or summarize what is blocking you.";
+            continue;
+          }
+          status = "stuck_loop_stopped";
+          break;
+        }
+
+        // Preserve reasoning_content + tool_calls within the active tool loop per DeepSeek V4.1 spec
+        const assistantMsg = {
+          role: "assistant",
+          content: content || null,
+          tool_calls: toolCalls,
+        };
+        if (reasoningContent) {
+          assistantMsg.reasoning_content = reasoningContent;
+        }
+        messages.push(assistantMsg);
+
+        const execOne = async (tc) => {
+          const name = tc?.function?.name || "";
+          const rawArgs = tc?.function?.arguments ?? "{}";
+          const summary = summarizeToolArgs(name, rawArgs);
+          const startLabel = formatToolStartLabel(name, rawArgs);
+          const tcId = tc?.id || `${step}-${name}-${Math.random().toString(36).slice(2, 6)}`;
+          startLiveToolCall(runId, step, { id: tcId, name, summary, actionLabel: startLabel });
+          emitProgress(step, fmtHeader(step, startLabel));
+          const t0 = Date.now();
+          const toolRes = await executeWorkspaceTool(name, rawArgs, ctx);
+          const durationMs = Date.now() - t0;
+          const doneLabel = formatToolDoneLabel(name, rawArgs, toolRes);
+          finishLiveToolCall(runId, step, tcId, {
+            ok: toolRes.ok,
+            durationMs,
+            outputPreview: toolRes.output,
+            actionLabel: doneLabel,
+            meta: toolRes.meta || null,
+          });
+          emitProgress(step, fmtHeader(step, doneLabel));
+          logEvent("tool_exec", {
+            run_id: runId,
+            step,
+            tool_name: name,
+            args_summary: summary,
+            ok: toolRes.ok,
+            duration_ms: durationMs,
+            error_preview: toolRes.ok ? null : toolRes.output,
+          });
+          return { tc, name, rawArgs, summary, doneLabel, res: toolRes };
+        };
+
+        const allReadOnly = toolCalls.every((tc) => isReadOnlyTool(tc?.function?.name));
+        const toolResults = allReadOnly
+          ? await Promise.all(toolCalls.map(execOne))
+          : await (async () => {
+              const sequential = [];
+              for (const tc of toolCalls) {
+                sequential.push(await execOne(tc));
+              }
+              return sequential;
+            })();
+
+        const attachedImages = [];
+        for (let i = 0; i < toolResults.length; i += 1) {
+          const item = toolResults[i];
+          trace.push({
+            step,
+            tool: item.name,
+            summary: item.summary,
+            ok: item.res.ok,
+          });
+          let toolContent = item.res.output;
+          if (
+            !budgetNoticeSent &&
+            clampedMaxSteps >= 5 &&
+            step >= Math.ceil(clampedMaxSteps * 0.85) &&
+            i === toolResults.length - 1
+          ) {
+            budgetNoticeSent = true;
+            toolContent += `\n\n[Step budget notice: ${step}/${clampedMaxSteps} steps used. Prioritize finishing remaining edits, running final verification, and returning a clear handoff summary if anything remains.]`;
+          }
+          messages.push({
+            role: "tool",
+            tool_call_id: item.tc.id,
+            content: toolContent,
+          });
+          if (item.res.attachedImage) {
+            attachedImages.push(item.res.attachedImage);
+          }
+        }
+        if (attachedImages.length > 0) {
+          messages.push({
+            role: "user",
+            content: [
+              {
+                type: "text",
+                text: `Attached workspace image(s) from read_image: ${attachedImages.map((img) => img.label).join(", ")}`,
+              },
+              ...attachedImages.map((img) => ({
+                type: "image_url",
+                image_url: img.detail ? { url: img.url, detail: img.detail } : { url: img.url },
+              })),
+            ],
+          });
+        }
+        const stepActionLabels = toolResults.map(
+          (item) => item.doneLabel || formatToolDoneLabel(item.name, item.rawArgs, item.res)
+        );
+        const instantTldr = reasoningContent.trim()
+          ? buildHeuristicThoughtTldr(reasoningContent, stepActionLabels)
+          : "";
+        markLiveStepDone(runId, step, {
+          content,
+          reasoning: reasoningContent,
+          thinkingSummary: instantTldr,
+          thinkingDurationMs: thoughtMs,
+        });
+        enqueueThoughtSummary(step, reasoningContent, stepActionLabels, instantTldr);
+        continue;
+      }
+
+      // Output hardening: detect raw DSML leak, degenerate repetition loops, or empty responses
+      const emptyOnLength = !content.trim() && finishReason === "length";
+      const emptyOnStop = !content.trim() && finishReason === "stop";
+
+      if (
+        (dsmlLeak || loopDetected || emptyOnLength || emptyOnStop) &&
+        recoveryRetries < MAX_RECOVERY_RETRIES &&
+        step < clampedMaxSteps
+      ) {
+        recoveryRetries += 1;
+        const issue = dsmlLeak
+          ? "raw DSML tool syntax leaked into plain text instead of structured tool calls"
+          : loopDetected
+            ? "a repetitive reasoning/output loop was detected"
+            : emptyOnLength
+              ? "max_tokens was hit before emitting final content"
+              : "empty final content was returned after stop";
+        console.error(
+          `[fireworks-mcp] agent step ${step} recovery retry ${recoveryRetries}/${MAX_RECOVERY_RETRIES}: ${issue}`
+        );
+        logEvent("recovery", {
+          run_id: runId,
+          step,
+          retry_num: recoveryRetries,
+          reason: issue,
+        });
+        emitProgress(
+          step,
+          fmtHeader(step, `Recovering (retry ${recoveryRetries}/${MAX_RECOVERY_RETRIES})`)
+        );
+        // Do NOT append the corrupted assistant turn to messages
+        transientRecoveryHint = dsmlLeak
+          ? "Formatting error detected in your previous attempt: tool syntax appeared as raw text instead of structured tool_calls. Emit proper structured tool calls or provide a concise plain-text final summary."
+          : loopDetected
+            ? "Your previous attempt entered a repetition loop. Stop repeating yourself and take the single next concrete action (either a clean tool call or a concise final summary)."
+            : "Your previous attempt produced no final content. Give a concise factual final answer or emit the next concrete tool call.";
+        continue;
+      }
+
+      finalText = content.trim();
+      if (!finalText && reasoningContent.trim()) {
+        finalText = `Note: Model returned reasoning without final content (finish_reason: ${finishReason ?? "unknown"}).\n\n<reasoning>\n${reasoningContent.trim()}\n</reasoning>`;
+      } else if (!finalText) {
+        finalText = `Agent finished with empty content (finish_reason: ${finishReason ?? "unknown"}).`;
+      }
+      const instantTldr = reasoningContent.trim()
+        ? buildHeuristicThoughtTldr(reasoningContent, ["Preparing final summary"])
+        : "";
+      markLiveStepDone(runId, step, {
+        content: finalText,
+        reasoning: reasoningContent,
+        thinkingSummary: instantTldr,
+        thinkingDurationMs: thoughtMs,
+      });
+      enqueueThoughtSummary(step, reasoningContent, ["Preparing final summary"], instantTldr);
+      status = "completed";
+      break;
+    }
+
+    // Graceful wrap-up call without tools when step budget is exhausted or stuck-loop circuit breaker fired
+    if (status === "max_steps_reached" || status === "stuck_loop_stopped") {
+      emitProgress(
+        stepsUsed,
+        fmtHeader(
+          stepsUsed,
+          status === "stuck_loop_stopped"
+            ? "Loop stopped — summarizing"
+            : "Max steps — summarizing"
+        )
+      );
+      messages.push({
+        role: "user",
+        content:
+          status === "stuck_loop_stopped"
+            ? "Execution stopped because the same tool call repeated consecutively without progress. Do NOT call any tools. Summarize clearly: what you accomplished, which files were changed/created/deleted, verification results so far, and what blocked progress."
+            : "You have reached the maximum step budget. Do NOT call any tools. Summarize clearly: what you accomplished, which files were changed/created/deleted, verification results so far, and what remains.",
+      });
+
+      try {
+        const wrapPayload = {
+          model,
+          messages,
+          temperature: sampling.temperature,
+          max_tokens: resolvedMaxTokens,
+          reasoning_effort: reasoningEffort,
+        };
+        if (sampling.top_p !== undefined) {
+          wrapPayload.top_p = sampling.top_p;
+        }
+        const wrapRes = await callFireworksChatStream({
+          baseUrl,
+          apiKey,
+          timeoutMs,
+          payload: wrapPayload,
+          cacheKey,
+          fallbackModel,
+          onDelta: (d) => appendLiveDelta(runId, clampedMaxSteps + 1, d),
+        });
+        resolvedModel = wrapRes.model || resolvedModel;
+        if (wrapRes.fallbackUsed) {
+          fallbackUsed = true;
+        }
+        accumulateUsage(usageTotals, wrapRes.usage, resolvedModel);
+        updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
+        const wrapSanitized = sanitizeContent(
+          wrapRes.message?.content,
+          wrapRes.message?.reasoning_content
+        );
+        logEvent("llm_step", {
+          run_id: runId,
+          tool: "Deepseek_MCP",
+          step: clampedMaxSteps + 1,
+          wrap_up: true,
+          model_requested: model,
+          model_used: resolvedModel,
+          fallback_used: Boolean(wrapRes.fallbackUsed),
+          http_retries: wrapRes.httpRetries ?? 0,
+          latency_ms: wrapRes.latencyMs ?? 0,
+          finish_reason: wrapRes.finish_reason,
+          prompt_tokens: wrapRes.usage?.prompt_tokens ?? 0,
+          cached_tokens: wrapRes.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+          completion_tokens: wrapRes.usage?.completion_tokens ?? 0,
+          reasoning_tokens: wrapRes.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
+          cost: wrapRes.usage?.cost ?? 0,
+          tool_calls_count: 0,
+          think_leak: wrapSanitized.strippedThinkLeak,
+          dsml_leak: false,
+          loop_detected: false,
+        });
+        finalText = wrapSanitized.content.trim()
+          ? wrapSanitized.content.trim()
+          : "Reached maximum step budget before producing a final response.";
+      } catch (err) {
+        finalText = `Reached maximum step budget; wrap-up summary call failed: ${err.message}`;
+      }
+    }
+  } catch (err) {
+    const cacheHitPct =
+      usageTotals.promptTokens > 0 ? (usageTotals.cachedTokens / usageTotals.promptTokens) * 100 : 0;
+    logEvent("run_end", {
+      run_id: runId,
+      tool: "Deepseek_MCP",
+      workspace_dir: workspaceRoot,
+      mode: resolvedMode,
+      session_id: sessionId,
+      model_used: resolvedModel,
+      reasoning_effort: reasoningEffort,
+      status: "error",
+      duration_ms: Date.now() - runStartMs,
+      steps_used: stepsUsed,
+      max_steps: clampedMaxSteps,
+      api_calls: usageTotals.apiCalls,
+      prompt_tokens: usageTotals.promptTokens,
+      cached_tokens: usageTotals.cachedTokens,
+      cache_hit_pct: Number(cacheHitPct.toFixed(1)),
+      peak_prompt_tokens: usageTotals.peakPromptTokens,
+      completion_tokens: usageTotals.completionTokens,
+      reasoning_tokens: usageTotals.reasoningTokens,
+      cost: usageTotals.cost,
+      fallback_used: fallbackUsed,
+      recovery_retries: recoveryRetries,
+      files_created: [...tracker.created].sort(),
+      files_modified: [...tracker.modified].sort(),
+      files_deleted: [...tracker.deleted].sort(),
+      error_preview: err?.message || String(err),
+    });
+    if (pendingSummaryPromises.length > 0) {
+    await Promise.race([
+      Promise.allSettled(pendingSummaryPromises),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  }
+
+  finishLiveRun(runId, {
+      status: "error",
+      error: err?.message || String(err),
+      usageTotals,
+      resolvedModel,
+      fallbackUsed,
+      files: {
+        created: [...tracker.created].sort(),
+        modified: [...tracker.modified].sort(),
+        deleted: [...tracker.deleted].sort(),
+      },
+    });
+    throw err;
+  }
+
+  if (pendingSummaryPromises.length > 0) {
+    await Promise.race([
+      Promise.allSettled(pendingSummaryPromises),
+      new Promise((resolve) => setTimeout(resolve, 2500)),
+    ]);
+  }
+
+  const cacheHitPct =
+    usageTotals.promptTokens > 0 ? (usageTotals.cachedTokens / usageTotals.promptTokens) * 100 : 0;
+  logEvent("run_end", {
+    run_id: runId,
+    tool: "Deepseek_MCP",
+    workspace_dir: workspaceRoot,
+    mode: resolvedMode,
+    session_id: sessionId,
+    model_used: resolvedModel,
+    reasoning_effort: reasoningEffort,
+    status,
+    duration_ms: Date.now() - runStartMs,
+    steps_used: stepsUsed,
+    max_steps: clampedMaxSteps,
+    api_calls: usageTotals.apiCalls,
+    prompt_tokens: usageTotals.promptTokens,
+    cached_tokens: usageTotals.cachedTokens,
+    cache_hit_pct: Number(cacheHitPct.toFixed(1)),
+    peak_prompt_tokens: usageTotals.peakPromptTokens,
+    completion_tokens: usageTotals.completionTokens,
+    reasoning_tokens: usageTotals.reasoningTokens,
+    cost: usageTotals.cost,
+    summary_calls: usageTotals.summaryCalls,
+    summary_cost: usageTotals.summaryCost,
+    fallback_used: fallbackUsed,
+    recovery_retries: recoveryRetries,
+    files_created: [...tracker.created].sort(),
+    files_modified: [...tracker.modified].sort(),
+    files_deleted: [...tracker.deleted].sort(),
+    error_preview: null,
+  });
+
+  if (sessionId && finalText) {
+    saveAgentTurn(sessionId, storedTaskText, finalText);
+  }
+
+  const gitDiffStat =
+    tracker.created.size + tracker.modified.size + tracker.deleted.size > 0
+      ? getGitDiffStat(workspaceRoot)
+      : "";
+
+  finishLiveRun(runId, {
+    status,
+    finalText,
+    files: {
+      created: [...tracker.created].sort(),
+      modified: [...tracker.modified].sort(),
+      deleted: [...tracker.deleted].sort(),
+    },
+    gitDiffStat,
+    error: null,
+    usageTotals,
+    resolvedModel,
+    fallbackUsed,
+  });
+
+  const summaryBlock = formatRunSummary({
+    status,
+    workspaceRoot,
+    mode: resolvedMode,
+    stepsUsed,
+    maxSteps: clampedMaxSteps,
+    tracker,
+    trace,
+    includeTrace,
+    resolvedModel,
+    reasoningEffort,
+    usageTotals,
+    fallbackUsed,
+    recoveryRetries,
+    gitDiffStat,
+  });
+
+  const fullText = `${finalText}\n\n---\n\n${summaryBlock}`;
+  if (returnObject) {
+    return {
+      text: fullText,
+      structured: getLiveRunSnapshot({ runId, strict: true, surface: "inline" }),
+    };
+  }
+  return fullText;
+}

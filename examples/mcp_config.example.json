@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "Fireworks": {
+      "command": "<PATH_TO_NODE>",
+      "args": [
+        "<PATH_TO_REPO>/server.mjs"
+      ],
+      "env": {
+        "FIREWORKS_API_KEY": "<YOUR_FIREWORKS_API_KEY>",
+        "FIREWORKS_MODEL": "accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast",
+        "FIREWORKS_FALLBACK_MODEL": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+        "FIREWORKS_REASONING_EFFORT": "high",
+        "FIREWORKS_MAX_TOKENS": "32768",
+        "FIREWORKS_MAX_STEPS": "100"
+      },
+      "timeoutSeconds": 1800,
+      "eagerTools": [
+        "Deepseek_MCP",
+        "ask_deepseek"
+      ]
+    }
+  }
+}

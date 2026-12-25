@@ -1,0 +1,27 @@
+{
+  "deepseek-executor-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"<PATH_TO_NODE>\" \"<PATH_TO_REPO>/deepseek-gate-hook.mjs\"",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  },
+  "context-size-alert": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "\"<PATH_TO_NODE>\" \"<PATH_TO_REPO>/context-alert-hook.mjs\"",
+        "timeout": 5
+      }
+    ]
+  }
+}
