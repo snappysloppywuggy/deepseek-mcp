@@ -16,7 +16,7 @@ Across any project, model, or reasoning effort, use **DeepSeek V4.1 Flash 1214 (
   - Clear implementation / bugfix / deploy → go **straight to `mode: "full"`** in 1 shot (avoid unnecessary 2-hop `read_only` → `full`, which costs an extra primary-model turn and busts DeepSeek's mode-specific prefix cache).
   - Keep individual runs reasonably scoped (<4 min when possible) on large chats so the primary model's ~5-min prompt cache stays warm.
 - **Execution & Mixed Tasks:** Call `mcp_Fireworks_Deepseek_MCP` directly for Step A (all code/repo/build/test/git/deploy work), run Antigravity-only tools natively for Step B (`browser`, `IsDaemon`, `manage_task`, `ArtifactMetadata`, `image-generator`, `/swarm`, `/teamwork`, other MCPs), and call DeepSeek again (reusing `session_id`) for Step C if follow-up edits/commits are needed.
-- Relay DeepSeek's `### DeepSeek Agent Run Summary` concisely (`<500` words) with clickable `file:///` links — avoid re-reading edited files natively or bloating output tokens. If DeepSeek hits `stuck_loop_stopped` or `max_steps_reached` with remaining items, issue a focused continuation call with a **fresh `session_id`**.
+- Relay DeepSeek's `### DeepSeek Agent Run Summary` concisely & proportionally with clickable `file:///` links (short summary of changes + verification results for routine executions; expand only when presenting complex audits, architecture trade-offs, or user-requested detail) — avoid re-reading edited files natively or re-typing code/diffs. If DeepSeek hits `stuck_loop_stopped` or `max_steps_reached` with remaining items, issue a focused continuation call with a **fresh `session_id`**.
 
 ## 2. Mode B — Orchestrator (Plan Mode / `exit_plan_mode` Active)
 - **Planner Phase (Plan Mode):**
