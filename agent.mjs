@@ -148,7 +148,12 @@ function buildHeuristicThoughtTldr(reasoning, actionLabels = []) {
     }
     proseLines.push(trimmed.replace(/^Step\s+\d+[^:]*:\s*/i, ""));
   }
-  const collapsed = proseLines.join(" ").replace(/\s+/g, " ").trim();
+  const collapsed = proseLines
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .replace(/^(?:(?:okay|ok|alright|hmm+|wait|actually|now|so|well)[,.\s—-]+)+/i, "")
+    .replace(/^(?:let'?s|let me|i need to|i should|i'll|i will|i'm going to|we need to|we should)\s+/i, "")
+    .trim();
   const sentences = collapsed.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter((s) => s.length >= 12);
   let out = "";
   for (const s of sentences) {

@@ -467,7 +467,7 @@ export function estimateFireworksCost(model, usage) {
 }
 
 export function cleanThoughtTldr(text) {
-  let s = typeof text === "string" ? text.trim() : "";
+  let s = typeof text === "string" ? text.replace(/\r\n/g, "\n").trim() : "";
   if (!s) return "";
   for (let i = 0; i < 6; i += 1) {
     const next = s
@@ -477,31 +477,33 @@ export function cleanThoughtTldr(text) {
     if (next === s) break;
     s = next;
   }
-  s = s
-    .replace(/\bStep\s+\d+(?:\s*\/\s*\d+)?\s*[:\-—]\s*/gi, "")
-    .replace(/\b(?:Think(?:ing)?|Thought)\s*:\s*/gi, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (s && /^[a-z]/.test(s)) {
-    s = s[0].toUpperCase() + s.slice(1);
-  }
-  return s;
+  const paragraphs = s
+    .split(/\n{2,}/)
+    .map((p) =>
+      p
+        .replace(/^\s*[-*•]\s+/gm, "")
+        .replace(/\bStep\s+\d+(?:\s*\/\s*\d+)?\s*[:\-—]\s*/gi, "")
+        .replace(/\b(?:Think(?:ing)?|Thought)\s*:\s*/gi, "")
+        .replace(/\s+/g, " ")
+        .trim()
+    )
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => (/^[a-z]/.test(p) ? p[0].toUpperCase() + p.slice(1) : p));
+  return paragraphs.join("\n\n");
 }
 
 export function needsLlmThoughtSummary(rawReasoning, heuristicTldr = "") {
   if (typeof rawReasoning !== "string") return false;
   const trimmed = rawReasoning.trim();
-  if (trimmed.length < 80) return false;
-  const looksMessy =
-    /```|=>|===|!==|\b(?:const|let|var|import|export|return)\s+\S|\bfunction\s*[a-zA-Z_$]*\s*\(|[{};]|^\s*Step\s+\d+|^\s*(?:Think(?:ing)?|Thought)\s*:/im.test(
+  if (trimmed.length < 35) return false;
+  const looksMessyOrConversational =
+    /```|=>|===|!==|\b(?:const|let|var|import|export|return)\s+\S|\bfunction\s*[a-zA-Z_$]*\s*\(|[{};]|^\s*Step\s+\d+|^\s*(?:Think(?:ing)?|Thought)\s*:|\b(?:okay|ok|hmm+|wait|actually|alright|let'?s|let me|i need to|i should|i'll|i will|i'm going to|i can|we need to|we should)\b/im.test(
       trimmed
     );
-  if (
-    !looksMessy &&
-    trimmed.length <= 220 &&
-    typeof heuristicTldr === "string" &&
-    heuristicTldr.length >= 25
-  ) {
+  if (looksMessyOrConversational) return true;
+  if (trimmed.length >= 45) return true;
+  if (typeof heuristicTldr === "string" && heuristicTldr.length >= 25) {
     return false;
   }
   return true;
@@ -522,12 +524,12 @@ export async function summarizeThoughtText({
     }
     const trimmed = reasoning.trim();
     const excerpt =
-      trimmed.length > 2400
-        ? `${trimmed.slice(0, 1200)}\n...\n${trimmed.slice(-1200)}`
+      trimmed.length > 2600
+        ? `${trimmed.slice(0, 1300)}\n...\n${trimmed.slice(-1300)}`
         : trimmed;
     const actionsLine =
       Array.isArray(actionLabels) && actionLabels.length > 0
-        ? `\nActions taken next: ${actionLabels.slice(0, 6).join("; ")}`
+        ? `\nNext tool actions: ${actionLabels.slice(0, 6).join("; ")}`
         : "";
     const userPrompt = `${excerpt}${actionsLine}`;
 
@@ -542,13 +544,13 @@ export async function summarizeThoughtText({
         model,
         stream: false,
         reasoning_effort: "none",
-        temperature: 0.2,
-        max_tokens: 160,
+        temperature: 0.25,
+        max_tokens: 240,
         messages: [
           {
             role: "system",
             content:
-              "Convert an AI coding agent's internal chain-of-thought into a concise, natural, human-readable TL;DR (1 to 3 short plain sentences, max 55 words) explaining what the agent evaluated, decided, or planned next. Write directly in clear human prose matching the language of the reasoning. NEVER output raw code blocks, line-by-line code drafts, markdown headings, bullet lists, step numbers ('Step X:', 'Step X'), or labels like 'Think:', 'Thinking:', 'Thought:', 'TL;DR:', or 'Summary:'.",
+              "Rewrite an AI coding agent's raw internal chain-of-thought into a crisp, calm, explanatory engineering note (like Gemini Thinking summaries). Style rules: (1) Use impersonal declarative or present-participle prose (e.g., 'Inspecting the auth middleware to...', 'Auditing the test suite reveals...'). (2) Structure clearly as 1 short paragraph (2-3 sentences, ~35-65 words) for simple steps, or 2 short paragraphs separated by a blank line (3-4 sentences total, ~60-95 words) when explaining a root cause, trade-off, or multi-part finding: state what was observed/evaluated, why it matters, and what is being done next. (3) Match the primary language of the reasoning. (4) STRICTLY FORBIDDEN: first-person ('I', 'me', 'my', 'we', 'let's', 'let me'), third-person meta-talk ('The agent', 'The model', 'The assistant'), conversational fillers ('Okay', 'Hmm', 'Wait', 'Actually', 'Now'), raw code blocks, bullet lists, markdown headings, step numbers ('Step X:'), or prefixes ('Think:', 'Thought:', 'TL;DR:', 'Summary:').",
           },
           { role: "user", content: userPrompt },
         ],
