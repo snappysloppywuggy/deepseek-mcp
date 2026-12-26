@@ -11,7 +11,8 @@
         "FIREWORKS_FALLBACK_MODEL": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
         "FIREWORKS_REASONING_EFFORT": "high",
         "FIREWORKS_MAX_TOKENS": "32768",
-        "FIREWORKS_MAX_STEPS": "100"
+        "FIREWORKS_MAX_STEPS": "100",
+        "FIREWORKS_HANDOFF_TOKENS": "256000"
       },
       "timeoutSeconds": 1800,
       "eagerTools": [

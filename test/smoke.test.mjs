@@ -6,7 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { isVerificationCommand, partitionToolCallsIntoWaves } from "../agent.mjs";
+import {
+  buildHandoffContinuationPrompt,
+  DEFAULT_CONTEXT_HANDOFF_TOKENS,
+  isVerificationCommand,
+  partitionToolCallsIntoWaves,
+  shouldTriggerContextHandoff,
+} from "../agent.mjs";
 import {
   cleanThoughtTldr,
   detectRepetitionLoop,
@@ -18,6 +24,7 @@ import {
   finishLiveRun,
   getLiveRunSnapshot,
   markLiveStepDone,
+  recordLiveHandoff,
   startLiveRun,
   startLiveStep,
   upsertLiveReviewer,
@@ -289,7 +296,137 @@ test("live-state.mjs redacts secrets during live streaming and preserves reviewe
   assert.match(errInline.run.steps[0].thinking, /REDACTED_FIREWORKS_KEY/);
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.9 + cached UI", async () => {
+test("agent.mjs auto context handoff trigger & continuation prompt preserve task, diff, and Layer-3 continuity", () => {
+  assert.equal(DEFAULT_CONTEXT_HANDOFF_TOKENS, 256000);
+
+  // Below threshold or disabled
+  assert.equal(
+    shouldTriggerContextHandoff({ lastPromptTokens: 255999, step: 20, maxSteps: 100 }),
+    false
+  );
+  assert.equal(
+    shouldTriggerContextHandoff({ lastPromptTokens: 300000, thresholdTokens: 0, step: 20, maxSteps: 100 }),
+    false
+  );
+  // At/above 256K threshold with budget remaining
+  assert.equal(
+    shouldTriggerContextHandoff({ lastPromptTokens: 256000, step: 40, maxSteps: 100 }),
+    true
+  );
+  // Guardrails: max 2 handoffs, skip near end of budget (<5 steps left), skip after consolidation
+  assert.equal(
+    shouldTriggerContextHandoff({ lastPromptTokens: 280000, handoffsCount: 2, step: 40, maxSteps: 100 }),
+    false
+  );
+  assert.equal(
+    shouldTriggerContextHandoff({ lastPromptTokens: 280000, step: 96, maxSteps: 100 }),
+    false
+  );
+  assert.equal(
+    shouldTriggerContextHandoff({
+      lastPromptTokens: 280000,
+      step: 40,
+      maxSteps: 100,
+      reviewConsolidationDone: true,
+    }),
+    false
+  );
+  // Cooldown & failure-cap guardrails after transient handoff error
+  assert.equal(
+    shouldTriggerContextHandoff({
+      lastPromptTokens: 280000,
+      step: 42,
+      nextAllowedStep: 45,
+      maxSteps: 100,
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerContextHandoff({
+      lastPromptTokens: 280000,
+      step: 45,
+      nextAllowedStep: 45,
+      handoffFailures: 1,
+      maxSteps: 100,
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerContextHandoff({
+      lastPromptTokens: 280000,
+      step: 50,
+      handoffFailures: 2,
+      maxSteps: 100,
+    }),
+    false
+  );
+
+  // Continuation prompt embeds original task verbatim, live files/diff, reviewer continuity, and brief
+  const prompt = buildHandoffContinuationPrompt({
+    originalTask: "Implement pagination strictly without inline styles.",
+    preloadedLabels: ["web/staff.js:1-90"],
+    tracker: {
+      created: new Set(["web/pager.js"]),
+      modified: new Set(["web/staff.js"]),
+      deleted: new Set(),
+    },
+    gitDiffStat: " web/staff.js | 12 ++++++------",
+    unreviewedFiles: new Set(["web/staff.js"]),
+    reviewerResults: [
+      {
+        num: 1,
+        label: "Auto-pipeline diff audit",
+        effort: "max",
+        verdict: "issues_found",
+        issuesCount: 1,
+        report: "1. HIGH web/pager.js:14 off-by-one page clamp",
+      },
+    ],
+    deliveredReviewerNums: new Set(),
+    activeReviewersCount: 1,
+    handoffBrief: "## Completed\n- Created web/pager.js\n## Remaining\n- Fix off-by-one and run tests",
+    segmentNum: 2,
+    fromTokens: 262144,
+    step: 44,
+    maxSteps: 100,
+  });
+  assert.match(prompt, /FRESH SEGMENT #2/);
+  assert.match(prompt, /Implement pagination strictly without inline styles\./);
+  assert.match(prompt, /web\/pager\.js/);
+  assert.match(prompt, /web\/staff\.js/);
+  assert.match(prompt, /1 background Layer-3 reviewer\(s\) still running/);
+  assert.match(prompt, /off-by-one page clamp/);
+  assert.match(prompt, /HANDOFF DELEGATION BRIEF FROM SEGMENT #1/);
+});
+
+test("live-state.mjs recordLiveHandoff redacts secrets and preserves handoff metadata in inline snapshot", () => {
+  startLiveRun({
+    runId: "smoke-handoff-1",
+    task: "handoff test",
+    workspaceDir: REPO_ROOT,
+    mode: "full",
+    model: "deepseek-v4p1-flash-1214-ultrafast",
+    maxSteps: 100,
+  });
+  startLiveStep("smoke-handoff-1", 44);
+  recordLiveHandoff("smoke-handoff-1", {
+    num: 1,
+    segment: 2,
+    atStep: 44,
+    fromTokens: 260000,
+    brief: "## Completed\nChecked key fw_handoffsecret1234567890",
+    durationMs: 2400,
+  });
+  finishLiveRun("smoke-handoff-1", { status: "completed", finalText: "Done" });
+  const snap = getLiveRunSnapshot({ runId: "smoke-handoff-1", strict: true, surface: "inline" });
+  assert.equal(snap.run.handoffs.length, 1);
+  assert.equal(snap.run.handoffs[0].segment, 2);
+  assert.equal(snap.run.steps[0].handoff.fromTokens, 260000);
+  assert.doesNotMatch(snap.run.steps[0].handoff.brief, /fw_handoffsecret1234567890/);
+  assert.match(snap.run.steps[0].handoff.brief, /REDACTED_FIREWORKS_KEY/);
+});
+
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.0 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -323,7 +460,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.9.9");
+  assert.equal(msgs[0].result.serverInfo.version, "2.10.0");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);

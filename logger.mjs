@@ -374,6 +374,7 @@ export function inspectLogs({
   const reviewerEnds = [];
   const reviewerRecoveries = [];
   let autoPipelinedReviewers = 0;
+  let contextHandoffs = 0;
 
   for (const ev of events) {
     switch (ev.type) {
@@ -397,6 +398,9 @@ export function inspectLogs({
         break;
       case "reviewer_auto_pipeline":
         autoPipelinedReviewers += 1;
+        break;
+      case "context_handoff":
+        contextHandoffs += 1;
         break;
       default:
         break;
@@ -471,7 +475,7 @@ export function inspectLogs({
     `- Runs: **${totalRuns}** total (${agentRuns} \`Deepseek_MCP\`, ${chatRuns} \`ask_deepseek\`) | completed=${completedRuns}, max_steps=${maxStepRuns}, error=${errorRuns} | avg duration=${formatDuration(avgRunDurationMs)}`,
     `- LLM Steps: **${llmSteps.length}** | avg latency=${formatDuration(avgStepLatencyMs)} | peak prompt=${peakPrompt.toLocaleString()} tokens`,
     `- Tokens & Cost: prompt=${totalPrompt.toLocaleString()} | cached=${totalCached.toLocaleString()} (**Cache Hit: ${cacheHitPct.toFixed(1)}%**) | completion=${totalCompletion.toLocaleString()} (${totalReasoning.toLocaleString()} reasoning) | total cost=**$${totalCost.toFixed(6)}**`,
-    `- Reliability & Anomalies: fallback_runs=${fallbackRuns} (steps=${fallbackSteps}) | http_retries=${httpRetries} | recoveries=${recoveries.length} | think_leak=${thinkLeaks} | dsml_leak=${dsmlLeaks} | loop_detected=${loopDetections}`,
+    `- Reliability & Anomalies: fallback_runs=${fallbackRuns} (steps=${fallbackSteps}) | http_retries=${httpRetries} | recoveries=${recoveries.length} | handoffs=${contextHandoffs} | think_leak=${thinkLeaks} | dsml_leak=${dsmlLeaks} | loop_detected=${loopDetections}`,
   ];
   if (reviewerEnds.length > 0) {
     const revClean = reviewerEnds.filter((r) => r.verdict === "clean").length;

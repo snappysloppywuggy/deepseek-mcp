@@ -85,6 +85,7 @@ function getOrCreateStep(run, stepNum) {
       thinkingDurationMs: 0,
       content: "",
       toolCalls: [],
+      handoff: null,
       startedAt: Date.now(),
       endedAt: null,
     };
@@ -131,6 +132,7 @@ export function startLiveRun({
     reviewTier: reviewTier || "off",
     reviewerEffort: reviewerEffort || "max",
     reviewers: [],
+    handoffs: [],
     fallbackUsed: false,
     currentStep: 0,
     maxSteps: maxSteps || 100,
@@ -291,6 +293,27 @@ export function upsertLiveReviewer(runId, reviewerObj) {
   } else {
     run.reviewers.push(clean);
   }
+  run.seq += 1;
+}
+
+export function recordLiveHandoff(runId, handoffObj) {
+  const run = runs.get(runId);
+  if (!run || !handoffObj) return;
+  if (!Array.isArray(run.handoffs)) run.handoffs = [];
+  const clean = {
+    num: typeof handoffObj.num === "number" ? handoffObj.num : run.handoffs.length + 1,
+    segment: typeof handoffObj.segment === "number" ? handoffObj.segment : run.handoffs.length + 2,
+    atStep: typeof handoffObj.atStep === "number" ? handoffObj.atStep : run.currentStep,
+    fromTokens: typeof handoffObj.fromTokens === "number" ? handoffObj.fromTokens : 0,
+    brief:
+      typeof handoffObj.brief === "string"
+        ? capHead(redactCommandSecrets(handoffObj.brief.trim()), 4000)
+        : "",
+    durationMs: typeof handoffObj.durationMs === "number" ? handoffObj.durationMs : null,
+  };
+  run.handoffs.push(clean);
+  const step = getOrCreateStep(run, clean.atStep);
+  step.handoff = clean;
   run.seq += 1;
 }
 
@@ -479,6 +502,12 @@ export function getLiveRunSnapshot({
       reviewTier: run.reviewTier || "off",
       reviewerEffort: run.reviewerEffort || "max",
       reviewers: Array.isArray(run.reviewers) ? run.reviewers.map((r) => ({ ...r })) : [],
+      handoffs: Array.isArray(run.handoffs)
+        ? run.handoffs.map((h) => ({
+            ...h,
+            brief: compactCompletedInline ? capHead(h.brief || "", 2000) : h.brief || "",
+          }))
+        : [],
       fallbackUsed: run.fallbackUsed,
       currentStep: run.currentStep,
       maxSteps: run.maxSteps,
@@ -512,6 +541,14 @@ export function getLiveRunSnapshot({
             ? redactCommandSecrets(s.content)
             : s.content,
         toolCalls: s.toolCalls.map((t) => ({ ...t })),
+        handoff: s.handoff
+          ? {
+              ...s.handoff,
+              brief: compactCompletedInline
+                ? capHead(s.handoff.brief || "", 2000)
+                : s.handoff.brief || "",
+            }
+          : null,
         startedAt: s.startedAt,
         endedAt: s.endedAt,
       })),

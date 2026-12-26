@@ -918,6 +918,41 @@ function render() {
         feed.appendChild(renderToolRow(run, s.step, tc));
       }
     }
+
+    if (s.handoff) {
+      const h = s.handoff;
+      const hKey = `handoff:${s.step}:${h.num || h.segment}`;
+      const isOpen = state.expandedTools.has(hKey);
+      const hasBrief = Boolean(h.brief && h.brief.trim());
+      const hWrap = el("div", "ag-row-wrap");
+      const hBtn = el(
+        hasBrief ? "button" : "div",
+        `ag-row ${hasBrief ? "expandable-row" : "static-row"}`
+      );
+      if (hasBrief) hBtn.type = "button";
+      const fromK = Math.round((h.fromTokens || 0) / 1000);
+      hBtn.appendChild(el("span", "ag-verb", "Context handoff"));
+      hBtn.appendChild(el("span", "ag-file", `${fromK}K → Segment #${h.segment || 2}`));
+      if (typeof h.durationMs === "number" && h.durationMs > 0) {
+        hBtn.appendChild(el("span", "ag-muted", formatSeconds(h.durationMs)));
+      }
+      if (hasBrief) {
+        hBtn.appendChild(createChevron(isOpen, "sub"));
+        hBtn.addEventListener("click", () => {
+          if (state.expandedTools.has(hKey)) {
+            state.expandedTools.delete(hKey);
+          } else {
+            state.expandedTools.add(hKey);
+          }
+          render();
+        });
+      }
+      hWrap.appendChild(hBtn);
+      if (hasBrief && isOpen) {
+        hWrap.appendChild(attachAutoHideScrollbar(el("pre", "ag-output", h.brief)));
+      }
+      feed.appendChild(hWrap);
+    }
   }
 
   if (Array.isArray(run.reviewers) && run.reviewers.length > 0) {
@@ -1007,6 +1042,10 @@ function render() {
     `${stepsCount} step${stepsCount === 1 ? "" : "s"}`,
     `${toolCount} action${toolCount === 1 ? "" : "s"}`,
   ];
+  const handoffsCount = Array.isArray(run.handoffs) ? run.handoffs.length : 0;
+  if (handoffsCount > 0) {
+    statsParts.push(`${handoffsCount} handoff${handoffsCount === 1 ? "" : "s"}`);
+  }
   if (changedCount > 0) {
     statsParts.push(`${changedCount} file${changedCount === 1 ? "" : "s"}`);
   }

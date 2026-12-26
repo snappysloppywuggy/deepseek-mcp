@@ -1,10 +1,12 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.9)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.10.0)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.9.9`)
+## Key Features (`v2.10.0`)
+
+- **Automatic In-Flight Context Handoff (256K Threshold)**: Prevents long-context degradation ("context rot") on heavy multi-file runs by automatically checkpointing once `prompt_tokens` reaches **`256,000`** (`FIREWORKS_HANDOFF_TOKENS`, `0` to disable, max 2 handoffs / 3 segments per run). The retiring segment generates a structured delegation brief (`Completed`, `Remaining`, `Key Codebase Facts`, `Dead Ends`, `Verification Status`), then rotates seamlessly into a fresh DeepSeek MCP segment (`cacheKey-seg2/3`) that retains the built-in system prompt, verbatim Orchestrator task/constraints, live `git diff --stat`, tracked files, and full Layer-3 Reviewer continuity (background reviewers keep running uninterrupted and Live UI stays on a single continuous stream).
 
 - **3-Layer Auto-Pipelined Review (`Spot` & `Curve`) + Effort-Aware Anti-Loop Rules**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), effort-calibrated discipline (`low`/`medium`/`high`/`xhigh`/`max`), runtime duplicate-query & repetition-loop hardening, **event-driven auto-pipelining** (automatically launches a background reviewer in parallel when Executor transitions from edits into verification test/build commands + streams completed findings live mid-run), dirty-file delta tracking (zero double-audit), honest `incomplete` verdict handling, and automatic final consolidation before returning to the Planner:
   - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (default **`max`** with strict single-pass anti-loop guardrails).
@@ -67,6 +69,7 @@ Designed to offload 100% of autonomous coding, multi-file repo audits, builds, t
 | `FIREWORKS_REVIEWER_EFFORT` | `max` | Default Layer-3 reviewer effort (`low`, `medium`, `high`, `xhigh`, `max`). |
 | `FIREWORKS_MAX_TOKENS` | `32768` | Default completion cap (auto-floors to `65536` for `max`). |
 | `FIREWORKS_MAX_STEPS` | `100` | Default max tool-loop steps (cap `250`). |
+| `FIREWORKS_HANDOFF_TOKENS` | `256000` | Auto in-flight context handoff threshold in prompt tokens (`0` disables; min `16000`). |
 | `FIREWORKS_TIMEOUT_MS` | `180000` | Per-request API timeout in milliseconds. |
 
 ## Security & Privacy Guardrails

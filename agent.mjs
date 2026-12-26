@@ -21,6 +21,7 @@ import {
   finishLiveToolCall,
   getLiveRunSnapshot,
   markLiveStepDone,
+  recordLiveHandoff,
   setLiveAction,
   setLiveStepThinkingSummary,
   startLiveRun,
@@ -43,6 +44,26 @@ import {
 
 const MAX_RECOVERY_RETRIES = 2;
 const CONTEXT_WARNING_TOKENS = 250000;
+export const DEFAULT_CONTEXT_HANDOFF_TOKENS = 256000;
+const MAX_AUTO_HANDOFFS = 2;
+const HANDOFF_MIN_REMAINING_STEPS = 5;
+const HANDOFF_EXTRACTION_PROMPT = [
+  "CONTEXT HANDOFF CHECKPOINT: Your active context window has reached the auto-handoff threshold.",
+  "Do NOT call any tools. Write a crisp, high-signal engineering delegation brief so a fresh DeepSeek MCP Executor segment can pick up seamlessly where you left off.",
+  "NOTE: The fresh segment will AUTOMATICALLY receive your built-in system prompt, the Orchestrator's original task verbatim, live file change lists, live git diff --stat, and Layer-3 reviewer states—so do NOT repeat boilerplate rules.",
+  "",
+  "Use these exact sections (keep concise, ~400-1200 words, concrete file paths/symbols/line ranges):",
+  "## Completed",
+  "- Concrete checklist of finished work and exact files edited/created.",
+  "## Remaining",
+  "- Exact pending items from the original task, ordered by priority, with target files/symbols.",
+  "## Key Codebase Facts",
+  "- Critical symbols, line ranges, API/CSS/route contracts, or quirks already discovered (so the fresh segment does not re-read or re-grep unnecessarily).",
+  "## Dead Ends / Avoid Repeating",
+  "- Failed hypotheses, commands, or approaches that did not work.",
+  "## Verification Status",
+  "- Exact test/build/audit commands already passed vs still needed after remaining edits.",
+].join("\n");
 const MAX_REVIEWERS_PER_RUN = 3;
 const REVIEWER_AWAIT_TIMEOUT_MS = 90000;
 const REVIEWER_DEEP_AWAIT_TIMEOUT_MS = 150000;
@@ -292,6 +313,129 @@ export function isVerificationCommand(command) {
   return false;
 }
 
+export function shouldTriggerContextHandoff({
+  lastPromptTokens = 0,
+  thresholdTokens = DEFAULT_CONTEXT_HANDOFF_TOKENS,
+  handoffsCount = 0,
+  maxHandoffs = MAX_AUTO_HANDOFFS,
+  handoffFailures = 0,
+  nextAllowedStep = 1,
+  step = 1,
+  maxSteps = 100,
+  reviewConsolidationDone = false,
+} = {}) {
+  if (!Number.isFinite(thresholdTokens) || thresholdTokens <= 0) return false;
+  if (!Number.isFinite(lastPromptTokens) || lastPromptTokens < thresholdTokens) return false;
+  if (handoffsCount >= maxHandoffs) return false;
+  if (handoffFailures >= MAX_AUTO_HANDOFFS) return false;
+  if (step < nextAllowedStep) return false;
+  if (reviewConsolidationDone) return false;
+  if (maxSteps - step < HANDOFF_MIN_REMAINING_STEPS) return false;
+  return true;
+}
+
+export function buildHandoffContinuationPrompt({
+  originalTask,
+  preloadedLabels = [],
+  tracker,
+  gitDiffStat = "",
+  unreviewedFiles = [],
+  reviewerResults = [],
+  deliveredReviewerNums = new Set(),
+  activeReviewersCount = 0,
+  handoffBrief = "",
+  segmentNum = 2,
+  fromTokens = 0,
+  step = 1,
+  maxSteps = 100,
+} = {}) {
+  const created = tracker?.created ? [...tracker.created].sort() : [];
+  const modified = tracker?.modified ? [...tracker.modified].sort() : [];
+  const deleted = tracker?.deleted ? [...tracker.deleted].sort() : [];
+  const unreviewed = Array.isArray(unreviewedFiles)
+    ? [...unreviewedFiles].sort()
+    : unreviewedFiles instanceof Set
+      ? [...unreviewedFiles].sort()
+      : [];
+  const fromK = Math.round((fromTokens || 0) / 1000);
+
+  const lines = [
+    `[IN-FLIGHT CONTEXT HANDOFF -> FRESH SEGMENT #${segmentNum}]`,
+    `Previous segment reached ~${fromK}K prompt tokens at step ${step}/${maxSteps} and rotated to a clean context window to maintain peak precision.`,
+    "Continue seamlessly from the Remaining items below. Do NOT redo completed work or re-read files unless needed for an active edit/fix. Follow ALL constraints and negative boundaries in the Original Task strictly.",
+    "",
+    "=== ORIGINAL TASK & CONSTRAINTS (VERBATIM FROM ORCHESTRATOR) ===",
+    String(originalTask || "").trim(),
+  ];
+
+  if (Array.isArray(preloadedLabels) && preloadedLabels.length > 0) {
+    lines.push(
+      "",
+      `Initial preloaded context file paths (do not re-dump; inspect only if needed): ${preloadedLabels.join(", ")}`
+    );
+  }
+
+  lines.push(
+    "",
+    "=== RUNTIME GROUND TRUTH (VERIFIED FROM DISK & EXECUTOR STATE) ===",
+    `- Files created so far: ${created.length ? created.join(", ") : "none"}`,
+    `- Files modified so far: ${modified.length ? modified.join(", ") : "none"}`,
+    `- Files deleted so far: ${deleted.length ? deleted.join(", ") : "none"}`,
+    `- Unreviewed dirty files pending Layer-3 audit: ${unreviewed.length ? unreviewed.join(", ") : "none"}`
+  );
+
+  if (gitDiffStat && gitDiffStat.trim()) {
+    lines.push("", "Current git diff --stat:", "```text", gitDiffStat.trim(), "```");
+  }
+
+  const revList = Array.isArray(reviewerResults)
+    ? [...reviewerResults].sort((a, b) => (a.num || 0) - (b.num || 0))
+    : [];
+  if (revList.length > 0 || activeReviewersCount > 0) {
+    lines.push("", "Layer-3 Review Subagent Status:");
+    for (const r of revList) {
+      const v =
+        r.verdict === "clean"
+          ? "CLEAN"
+          : r.verdict === "issues_found"
+            ? `ISSUES_FOUND (${r.issuesCount || 1})`
+            : r.verdict === "incomplete"
+              ? "INCOMPLETE"
+              : `ERROR (${r.error || "failed"})`;
+      const deliveredTag = deliveredReviewerNums?.has?.(r.num) ? " [already delivered]" : "";
+      lines.push(`- Reviewer #${r.num} (${r.effort || "max"}) '${r.label || "audit"}': ${v}${deliveredTag}`);
+    }
+    if (activeReviewersCount > 0) {
+      lines.push(
+        `- ${activeReviewersCount} background Layer-3 reviewer(s) still running — findings will be injected automatically when ready.`
+      );
+    }
+    const pendingFindings = revList.filter(
+      (r) =>
+        r &&
+        r.verdict === "issues_found" &&
+        r.report &&
+        !deliveredReviewerNums?.has?.(r.num)
+    );
+    if (pendingFindings.length > 0) {
+      lines.push("", "Pending Layer-3 Reviewer Findings (evaluate & fix before final tests):");
+      for (const r of pendingFindings) {
+        lines.push(`### Reviewer #${r.num} (${r.effort || "max"}) — ${r.label}\n${r.report}`);
+      }
+    }
+  }
+
+  lines.push(
+    "",
+    `=== HANDOFF DELEGATION BRIEF FROM SEGMENT #${segmentNum - 1} ===`,
+    String(handoffBrief || "").trim() || "(No narrative brief provided; continue from Original Task + Runtime Ground Truth above.)",
+    "",
+    "Proceed immediately with the next concrete tool call(s) to finish Remaining items and verify cleanly."
+  );
+
+  return lines.join("\n");
+}
+
 function shortBase(p) {
   const s = typeof p === "string" ? p.trim().replace(/\\/g, "/") : "";
   if (!s || s === ".") return ".";
@@ -502,6 +646,7 @@ function formatRunSummary({
   reviewTier,
   reviewerEffort = "max",
   reviewerResults = [],
+  handoffs = [],
   stepsUsed,
   maxSteps,
   tracker,
@@ -556,7 +701,14 @@ function formatRunSummary({
     }
   }
 
-  if (usageTotals.peakPromptTokens >= CONTEXT_WARNING_TOKENS) {
+  if (Array.isArray(handoffs) && handoffs.length > 0) {
+    const hList = handoffs
+      .map((h) => `step ${h.atStep}: ${Math.round((h.fromTokens || 0) / 1000)}K -> Segment #${h.segment}`)
+      .join(", ");
+    lines.push(`- Context Handoffs: ${handoffs.length} (${hList})`);
+  }
+
+  if (usageTotals.peakPromptTokens >= CONTEXT_WARNING_TOKENS && (!handoffs || handoffs.length === 0)) {
     lines.push(
       `- Context Warning: Peak prompt reached ${usageTotals.peakPromptTokens} tokens (~250K+). Consider starting a fresh session_id to avoid long-context degradation.`
     );
@@ -605,6 +757,7 @@ export async function runDeepseekAgent({
   sessionId = null,
   systemPrompt = null,
   maxSteps = 100,
+  contextHandoffTokens = DEFAULT_CONTEXT_HANDOFF_TOKENS,
   includeTrace = false,
   onProgress = null,
   returnObject = false,
@@ -647,7 +800,12 @@ export async function runDeepseekAgent({
     defaultMaxTokens,
     reasoningEffort: effectiveExecutorEffort,
   });
-  const cacheKey = sessionId ? `agent-${sessionId}` : `agent-run-${randomUUID().slice(0, 12)}`;
+  const resolvedHandoffThreshold =
+    Number.isFinite(contextHandoffTokens) && contextHandoffTokens >= 0
+      ? contextHandoffTokens
+      : DEFAULT_CONTEXT_HANDOFF_TOKENS;
+  const baseCacheKey = sessionId ? `agent-${sessionId}` : `agent-run-${randomUUID().slice(0, 12)}`;
+  let activeCacheKey = baseCacheKey;
   const runId = randomUUID().slice(0, 12);
   const runStartMs = Date.now();
 
@@ -752,6 +910,10 @@ export async function runDeepseekAgent({
   let reviewConsolidationDone = false;
   let reviewerCounter = 0;
   let activeReviewersCount = 0;
+  let currentSegment = 1;
+  let handoffFailures = 0;
+  let nextHandoffAllowedStep = 1;
+  const handoffs = [];
   const unreviewedFiles = new Set();
   const deliveredReviewerNums = new Set();
   const pendingReviewerPromises = [];
@@ -958,7 +1120,7 @@ export async function runDeepseekAgent({
           apiKey,
           timeoutMs,
           payload,
-          cacheKey,
+          cacheKey: activeCacheKey,
           fallbackModel,
           onHeartbeat: ({ phase }) => {
             livePhase = phase;
@@ -1184,6 +1346,7 @@ export async function runDeepseekAgent({
         }
 
         const attachedImages = [];
+        const stepInjectedReviewerNums = [];
         for (let i = 0; i < toolResults.length; i += 1) {
           const item = toolResults[i];
           trace.push({
@@ -1207,6 +1370,7 @@ export async function runDeepseekAgent({
             if (readyFindings.length > 0) {
               for (const r of readyFindings) {
                 deliveredReviewerNums.add(r.num);
+                stepInjectedReviewerNums.push(r.num);
               }
               const liveDigest = readyFindings
                 .map(
@@ -1263,6 +1427,185 @@ export async function runDeepseekAgent({
           thinkingDurationMs: thoughtMs,
         });
         enqueueThoughtSummary(step, reasoningContent, stepActionLabels, instantTldr);
+
+        // Automatic In-Flight Context Handoff (rotates to a clean Segment #2/#3 once prompt_tokens crosses threshold)
+        const stepPromptTokens = res.usage?.prompt_tokens ?? 0;
+        if (
+          shouldTriggerContextHandoff({
+            lastPromptTokens: stepPromptTokens,
+            thresholdTokens: resolvedHandoffThreshold,
+            handoffsCount: handoffs.length,
+            maxHandoffs: MAX_AUTO_HANDOFFS,
+            handoffFailures,
+            nextAllowedStep: nextHandoffAllowedStep,
+            step,
+            maxSteps: clampedMaxSteps,
+            reviewConsolidationDone,
+          })
+        ) {
+          const nextSegment = currentSegment + 1;
+          const fromK = Math.round(stepPromptTokens / 1000);
+          emitProgress(step, fmtHeader(step, `Context handoff (${fromK}K -> Segment #${nextSegment})`));
+          setLiveAction(runId, `Context handoff (${fromK}K -> Segment #${nextSegment})`);
+          const hStartMs = Date.now();
+          try {
+            const hSampling = resolveSampling({ reasoningEffort: "low" });
+            // Avoid two consecutive user messages if this step attached read_image frames as a user turn
+            const hMessages = [...messages];
+            const lastMsg = hMessages[hMessages.length - 1];
+            if (lastMsg?.role === "user") {
+              if (Array.isArray(lastMsg.content)) {
+                hMessages[hMessages.length - 1] = {
+                  ...lastMsg,
+                  content: [...lastMsg.content, { type: "text", text: HANDOFF_EXTRACTION_PROMPT }],
+                };
+              } else {
+                hMessages[hMessages.length - 1] = {
+                  ...lastMsg,
+                  content: `${String(lastMsg.content || "")}\n\n${HANDOFF_EXTRACTION_PROMPT}`,
+                };
+              }
+            } else {
+              hMessages.push({ role: "user", content: HANDOFF_EXTRACTION_PROMPT });
+            }
+            const hPayload = {
+              model: resolvedModel || model,
+              messages: hMessages,
+              temperature: hSampling.temperature,
+              max_tokens: 4096,
+              reasoning_effort: "low",
+            };
+            if (hSampling.top_p !== undefined) {
+              hPayload.top_p = hSampling.top_p;
+            }
+            const hRes = await callFireworksChatStream({
+              baseUrl,
+              apiKey,
+              timeoutMs,
+              payload: hPayload,
+              cacheKey: activeCacheKey,
+              fallbackModel,
+            });
+            resolvedModel = hRes.model || resolvedModel;
+            if (hRes.fallbackUsed) fallbackUsed = true;
+            accumulateUsage(usageTotals, hRes.usage, resolvedModel);
+            updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
+            const hSanitized = sanitizeContent(
+              hRes.message?.content,
+              hRes.message?.reasoning_content
+            );
+            const hDurationMs = Date.now() - hStartMs;
+            logEvent("llm_step", {
+              run_id: runId,
+              tool: "Deepseek_MCP",
+              step,
+              handoff_summary: true,
+              segment: nextSegment,
+              model_requested: model,
+              model_used: resolvedModel,
+              fallback_used: Boolean(hRes.fallbackUsed),
+              http_retries: hRes.httpRetries ?? 0,
+              latency_ms: hRes.latencyMs ?? hDurationMs,
+              finish_reason: hRes.finish_reason,
+              prompt_tokens: hRes.usage?.prompt_tokens ?? 0,
+              cached_tokens: hRes.usage?.prompt_tokens_details?.cached_tokens ?? 0,
+              completion_tokens: hRes.usage?.completion_tokens ?? 0,
+              reasoning_tokens: hRes.usage?.completion_tokens_details?.reasoning_tokens ?? 0,
+              cost: hRes.usage?.cost ?? 0,
+              tool_calls_count: 0,
+              think_leak: hSanitized.strippedThinkLeak,
+              dsml_leak: false,
+              loop_detected: false,
+            });
+
+            const brief = hSanitized.content.trim();
+            if (brief.length > 0) {
+              // Any reviewer findings injected on THIS exact step have not been acted on yet—
+              // unmark them briefly so their verbatim report is embedded directly in Segment #nextSegment.
+              for (const num of stepInjectedReviewerNums) {
+                deliveredReviewerNums.delete(num);
+              }
+              const liveDiffStat =
+                tracker.created.size + tracker.modified.size + tracker.deleted.size > 0
+                  ? getGitDiffStat(workspaceRoot)
+                  : "";
+              const continuationText = buildHandoffContinuationPrompt({
+                originalTask: task,
+                preloadedLabels: preloaded.labels,
+                tracker,
+                gitDiffStat: liveDiffStat,
+                unreviewedFiles,
+                reviewerResults,
+                deliveredReviewerNums,
+                activeReviewersCount,
+                handoffBrief: brief,
+                segmentNum: nextSegment,
+                fromTokens: stepPromptTokens,
+                step,
+                maxSteps: clampedMaxSteps,
+              });
+              // Mark any undelivered ISSUES_FOUND reviewer reports that were just embedded into continuationText
+              for (const r of reviewerResults) {
+                if (r && r.verdict === "issues_found" && r.report && !deliveredReviewerNums.has(r.num)) {
+                  deliveredReviewerNums.add(r.num);
+                }
+              }
+              const nextUserPayload = buildMultimodalUserContent(continuationText, images, {
+                workspaceRoot,
+                allowOutsideWorkspace: true,
+                imageDetail,
+              });
+              // Reset messages[] cleanly to [original system prompt, fresh continuation user message]
+              messages.length = 1;
+              messages.push({ role: "user", content: nextUserPayload.content });
+              currentSegment = nextSegment;
+              activeCacheKey = `${baseCacheKey}-seg${currentSegment}`;
+              identicalBatchStreak = 0;
+              lastBatchSig = null;
+
+              const hMeta = {
+                num: handoffs.length + 1,
+                segment: currentSegment,
+                atStep: step,
+                fromTokens: stepPromptTokens,
+                brief,
+                durationMs: hDurationMs,
+              };
+              handoffs.push(hMeta);
+              recordLiveHandoff(runId, hMeta);
+              logEvent("context_handoff", {
+                run_id: runId,
+                step,
+                handoff_num: hMeta.num,
+                segment: currentSegment,
+                from_prompt_tokens: stepPromptTokens,
+                brief_chars: brief.length,
+                duration_ms: hDurationMs,
+                active_reviewers: activeReviewersCount,
+                unreviewed_files: unreviewedFiles.size,
+              });
+              emitProgress(step, fmtHeader(step, `Resumed in fresh Segment #${currentSegment}`));
+              setLiveAction(runId, `Resumed in fresh Segment #${currentSegment}`);
+            } else {
+              handoffFailures += 1;
+              nextHandoffAllowedStep = step + 5;
+              logEvent("context_handoff_failed", {
+                run_id: runId,
+                step,
+                reason: "empty handoff summary response",
+              });
+            }
+          } catch (hErr) {
+            handoffFailures += 1;
+            nextHandoffAllowedStep = step + 5;
+            console.error(`[fireworks-mcp] context handoff at step ${step} failed:`, hErr?.message || String(hErr));
+            logEvent("context_handoff_failed", {
+              run_id: runId,
+              step,
+              reason: hErr?.message || String(hErr),
+            });
+          }
+        }
         continue;
       }
 
@@ -1450,7 +1793,7 @@ export async function runDeepseekAgent({
           apiKey,
           timeoutMs,
           payload: wrapPayload,
-          cacheKey,
+          cacheKey: activeCacheKey,
           fallbackModel,
           onDelta: (d) => appendLiveDelta(runId, clampedMaxSteps + 1, d),
         });
@@ -1500,9 +1843,11 @@ export async function runDeepseekAgent({
       tool: "Deepseek_MCP",
       workspace_dir: workspaceRoot,
       mode: resolvedMode,
+      handoffs_count: handoffs.length,
+      segments_used: currentSegment,
       session_id: sessionId,
       model_used: resolvedModel,
-      reasoning_effort: reasoningEffort,
+      reasoning_effort: effectiveExecutorEffort,
       status: "error",
       duration_ms: Date.now() - runStartMs,
       steps_used: stepsUsed,
@@ -1561,6 +1906,8 @@ export async function runDeepseekAgent({
     review_tier: effectiveReviewTier,
     reviewer_effort: effectiveReviewerEffort,
     reviewers_count: reviewerResults.length,
+    handoffs_count: handoffs.length,
+    segments_used: currentSegment,
     session_id: sessionId,
     model_used: resolvedModel,
     reasoning_effort: effectiveExecutorEffort,
@@ -1617,6 +1964,7 @@ export async function runDeepseekAgent({
     reviewTier: effectiveReviewTier,
     reviewerEffort: effectiveReviewerEffort,
     reviewerResults: [...reviewerResults].sort((a, b) => a.num - b.num),
+    handoffs,
     stepsUsed,
     maxSteps: clampedMaxSteps,
     tracker,

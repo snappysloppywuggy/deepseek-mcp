@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
-import { resetAgentSession, runDeepseekAgent } from "./agent.mjs";
+import {
+  DEFAULT_CONTEXT_HANDOFF_TOKENS,
+  resetAgentSession,
+  runDeepseekAgent,
+} from "./agent.mjs";
 import {
   callFireworksChatStream,
   formatElapsedSeconds,
@@ -97,6 +101,16 @@ const DEFAULT_MAX_STEPS =
   Number.isFinite(parsedMaxSteps) && parsedMaxSteps > 0
     ? Math.min(250, parsedMaxSteps)
     : 100;
+
+const rawHandoffEnv = process.env.FIREWORKS_HANDOFF_TOKENS;
+const parsedHandoffTokens =
+  rawHandoffEnv !== undefined ? Number.parseInt(rawHandoffEnv, 10) : DEFAULT_CONTEXT_HANDOFF_TOKENS;
+const CONFIGURED_HANDOFF_TOKENS =
+  parsedHandoffTokens === 0
+    ? 0
+    : Number.isFinite(parsedHandoffTokens) && parsedHandoffTokens >= 16000
+      ? parsedHandoffTokens
+      : DEFAULT_CONTEXT_HANDOFF_TOKENS;
 
 const API_KEY = process.env.FIREWORKS_API_KEY || "";
 
@@ -835,6 +849,7 @@ async function handleRunDeepseekAgent(args, progressToken) {
       sessionId,
       systemPrompt,
       maxSteps,
+      contextHandoffTokens: CONFIGURED_HANDOFF_TOKENS,
       includeTrace,
       onProgress,
       returnObject: true,
@@ -941,7 +956,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.9.9",
+            version: "2.10.0",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,
