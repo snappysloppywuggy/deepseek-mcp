@@ -8,6 +8,7 @@ import {
   resolveMaxTokens,
   cleanThoughtTldr,
   estimateFireworksCost,
+  formatElapsedSeconds,
   needsLlmThoughtSummary,
   resolveSampling,
   sanitizeContent,
@@ -90,7 +91,7 @@ function buildAgentSystemPrompt(workspaceRoot, mode, maxSteps, extraSystemPrompt
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
     "5. Batch independent read-only inspections in parallel tool calls to minimize round trips.",
-    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. During debugging/iteration, run fast targeted tests (single file/test case) first, and run slow full test suites once at the end after fixes stabilize. Fix any failures before finishing.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. During debugging/iteration, run fast targeted tests (single file/test case) first, and run slow full test suites once at the end after fixes stabilize. Fix any failures before finishing. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes), verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces, and run any available UI/layout audit suite when modifying CSS/DOM.",
     "7. Prefer concrete action and verification over prolonged deliberation. Once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep reasoning focused and final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
@@ -508,9 +509,10 @@ export async function runDeepseekAgent({
   let budgetNoticeSent = false;
 
   const MAX_SUMMARY_CONCURRENCY = 2;
-  const MAX_LLM_SUMMARIES = 50;
+  const MAX_LLM_SUMMARIES = 100;
   let activeSummaries = 0;
   let llmSummaryCount = 0;
+  const recentThoughtOpeners = [];
   const summaryQueue = [];
   const pendingSummaryPromises = [];
 
@@ -541,9 +543,15 @@ export async function runDeepseekAgent({
         model: targetModel,
         reasoning: redactedReasoning,
         actionLabels,
+        recentOpeners: [...recentThoughtOpeners],
         timeoutMs: 8000,
       });
       if (sumRes?.text) {
+        const opener = (sumRes.text.trim().split(/\s+/)[0] || "").replace(/[^a-zA-Z0-9_-]/g, "");
+        if (opener) {
+          recentThoughtOpeners.push(opener);
+          if (recentThoughtOpeners.length > 6) recentThoughtOpeners.shift();
+        }
         setLiveStepThinkingSummary(runId, stepNum, sumRes.text);
       }
       if (sumRes) {
@@ -568,12 +576,14 @@ export async function runDeepseekAgent({
     }
   };
 
-  const formatPhaseElapsed = (phase, sec) =>
-    phase === "thinking"
-      ? `Thinking ${sec}s`
+  const formatPhaseElapsed = (phase, sec) => {
+    const dur = formatElapsedSeconds(sec);
+    return phase === "thinking"
+      ? `Thinking ${dur}`
       : phase === "tool_calls"
-        ? `Preparing tools ${sec}s`
-        : `Writing response ${sec}s`;
+        ? `Preparing tools ${dur}`
+        : `Writing response ${dur}`;
+  };
 
   const fmtHeader = (step, action) => `(step ${step}/${clampedMaxSteps}): ${action}`;
 
@@ -651,7 +661,7 @@ export async function runDeepseekAgent({
       const reasoningContent = sanitized.reasoning;
       if (reasoningContent.length > 0) {
         const thoughtSec = Math.max(1, Math.round(thoughtMs / 1000));
-        const act = `Thought ${thoughtSec}s`;
+        const act = `Thought ${formatElapsedSeconds(thoughtSec)}`;
         setLiveAction(runId, act);
         emitProgress(step, fmtHeader(step, act));
       }

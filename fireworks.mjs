@@ -466,6 +466,21 @@ export function estimateFireworksCost(model, usage) {
   );
 }
 
+export function formatElapsedSeconds(totalSec) {
+  const sec = Math.max(0, Math.round(Number(totalSec) || 0));
+  if (sec < 60) return `${sec}s`;
+  const hours = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  if (hours > 0) {
+    const parts = [`${hours}h`];
+    if (mins > 0) parts.push(`${mins}m`);
+    if (rem > 0) parts.push(`${rem}s`);
+    return parts.join(" ");
+  }
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
+
 export function cleanThoughtTldr(text) {
   let s = typeof text === "string" ? text.replace(/\r\n/g, "\n").trim() : "";
   if (!s) return "";
@@ -515,6 +530,7 @@ export async function summarizeThoughtText({
   model,
   reasoning,
   actionLabels = [],
+  recentOpeners = [],
   timeoutMs = 8000,
   fetchImpl = fetch,
 }) {
@@ -531,7 +547,11 @@ export async function summarizeThoughtText({
       Array.isArray(actionLabels) && actionLabels.length > 0
         ? `\nNext tool actions: ${actionLabels.slice(0, 6).join("; ")}`
         : "";
-    const userPrompt = `${excerpt}${actionsLine}`;
+    const recentLine =
+      Array.isArray(recentOpeners) && recentOpeners.length > 0
+        ? `\nAvoid starting with any of these recently used opening words: ${recentOpeners.slice(-5).join(", ")}`
+        : "";
+    const userPrompt = `${excerpt}${actionsLine}${recentLine}`;
 
     const url = `${baseUrl}/chat/completions`;
     const response = await fetchImpl(url, {
@@ -544,13 +564,25 @@ export async function summarizeThoughtText({
         model,
         stream: false,
         reasoning_effort: "none",
-        temperature: 0.25,
+        temperature: 0.35,
         max_tokens: 240,
         messages: [
           {
             role: "system",
-            content:
-              "Rewrite an AI coding agent's raw internal chain-of-thought into a crisp, calm, explanatory engineering note (like Gemini Thinking summaries). Style rules: (1) Use impersonal declarative or present-participle prose (e.g., 'Inspecting the auth middleware to...', 'Auditing the test suite reveals...'). (2) Structure clearly as 1 short paragraph (2-3 sentences, ~35-65 words) for simple steps, or 2 short paragraphs separated by a blank line (3-4 sentences total, ~60-95 words) when explaining a root cause, trade-off, or multi-part finding: state what was observed/evaluated, why it matters, and what is being done next. (3) Match the primary language of the reasoning. (4) STRICTLY FORBIDDEN: first-person ('I', 'me', 'my', 'we', 'let's', 'let me'), third-person meta-talk ('The agent', 'The model', 'The assistant'), conversational fillers ('Okay', 'Hmm', 'Wait', 'Actually', 'Now'), raw code blocks, bullet lists, markdown headings, step numbers ('Step X:'), or prefixes ('Think:', 'Thought:', 'TL;DR:', 'Summary:').",
+            content: [
+              "Distill an AI coding agent's raw chain-of-thought into a crisp, calm, explanatory engineering note matching Gemini's Thinking style.",
+              "Core style rules:",
+              "1. Lead directly with the TECHNICAL SUBJECT, CONSTRAINT, SYMPTOM, OR ROOT CAUSE (a concrete noun phrase)—NEVER narrate tool clicks.",
+              "2. Explain CAUSE -> EFFECT -> DECISION (why something happens or what risk/constraint matters, then the concrete resolution). Do not pad trivial steps: use 1 sharp sentence (~18-35 words) for simple steps, or 1-2 short paragraphs separated by a blank line (2-4 sentences, ~45-90 words) for root-cause analysis or multi-part trade-offs.",
+              "3. STRICTLY BANNED OPENING WORDS (never start a sentence or paragraph with these repetitive gerunds): Inspecting, Checking, Reading, Examining, Looking, Searching, Analyzing, Auditing, Reviewing, Opening, Fetching, Listing, Scanning, Running, Verifying, Updating, Editing.",
+              "4. STRICTLY FORBIDDEN ANYWHERE: first-person ('I', 'me', 'my', 'we', 'let's', 'let me'), meta-talk ('The agent', 'The model', 'The assistant'), fillers ('Okay', 'Hmm', 'Wait', 'Actually', 'Now'), raw code blocks, bullet lists, markdown headings, step numbers ('Step X:'), or prefixes ('Think:', 'Thought:', 'TL;DR:', 'Summary:').",
+              "5. Match the primary language of the reasoning.",
+              "Style contrasts:",
+              "- BAD: 'Inspecting bee-toolbar.css to check why buttons wrap on narrow viewports.'",
+              "- GOOD: 'Responsive flex constraints in bee-toolbar.css risk pushing action buttons onto a second line on narrow viewports. Container sizing rules need verification to separate flex-wrap behavior from intrinsic width caps.'",
+              "- BAD: 'Checking backend routing to verify whether bee-blueprint.js is allowed.'",
+              "- GOOD: 'Unlisted static overlay assets trigger recursive redirect loops on public authentication routes. Backend allowlist rules need an explicit exemption or template exclusion before deployment.'",
+            ].join("\n"),
           },
           { role: "user", content: userPrompt },
         ],

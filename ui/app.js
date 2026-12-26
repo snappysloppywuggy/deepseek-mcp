@@ -116,16 +116,32 @@ function createChevron(isOpen, tier = "sub") {
   return svg;
 }
 
+function formatClockSeconds(totalSec) {
+  const sec = Math.max(0, Math.round(totalSec));
+  if (sec < 60) return `${sec}s`;
+  const hours = Math.floor(sec / 3600);
+  const mins = Math.floor((sec % 3600) / 60);
+  const rem = sec % 60;
+  if (hours > 0) {
+    const parts = [`${hours}h`];
+    if (mins > 0) parts.push(`${mins}m`);
+    if (rem > 0) parts.push(`${rem}s`);
+    return parts.join(" ");
+  }
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
+
 function formatDuration(ms) {
   if (typeof ms !== "number" || ms < 0) return "0.0s";
   if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  return formatClockSeconds(ms / 1000);
 }
 
 function formatSeconds(ms) {
   if (typeof ms !== "number" || ms <= 0) return "<1s";
   const sec = Math.round(ms / 1000);
-  return sec <= 0 ? "<1s" : `${sec}s`;
+  return sec <= 0 ? "<1s" : formatClockSeconds(sec);
 }
 
 function formatTokens(n) {

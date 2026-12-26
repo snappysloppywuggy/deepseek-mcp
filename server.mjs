@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { resetAgentSession, runDeepseekAgent } from "./agent.mjs";
 import {
   callFireworksChatStream,
+  formatElapsedSeconds,
   resolveMaxTokens,
   resolveSampling,
   sanitizeContent,
@@ -579,7 +580,10 @@ async function handleAskDeepseek(args, progressToken) {
                   progressToken,
                   progress: 1,
                   total: 1,
-                  message: phase === "thinking" ? `Thinking ${sec}s` : `Writing ${sec}s`,
+                  message:
+                    phase === "thinking"
+                      ? `Thinking ${formatElapsedSeconds(sec)}`
+                      : `Writing ${formatElapsedSeconds(sec)}`,
                 },
               });
             }
@@ -864,7 +868,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.8.1",
+            version: "2.8.2",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,
