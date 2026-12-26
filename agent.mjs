@@ -282,7 +282,7 @@ export function isVerificationCommand(command) {
       continue;
     }
     if (
-      /\b(?:go\s+(?:test|vet|build)|npm\s+(?:test|run\s+(?:test|build|lint|check|audit|verify))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|node\s+--test|pytest|vitest|jest|mocha|playwright|cargo\s+(?:test|check|build)|tsc\b|eslint\b|mvn\s+test|gradle\s+test|dotnet\s+test|ui-audit)\b/i.test(
+      /\b(?:go\s+(?:test|vet|build)|npm\s+(?:test|run\s+(?:test|build|lint|check|audit|verify))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|node(?:\.exe)?['"]?\s+--test|pytest|vitest|jest|mocha|playwright|cargo\s+(?:test|check|build)|tsc\b|eslint\b|mvn\s+test|gradle\s+test|dotnet\s+test|ui-audit)\b/i.test(
         seg
       )
     ) {

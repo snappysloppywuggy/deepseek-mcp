@@ -1,10 +1,10 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.6)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.7)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.9.6`)
+## Key Features (`v2.9.7`)
 
 - **3-Layer Auto-Pipelined Review (`Spot` & `Curve`) + Effort-Aware Anti-Loop Rules**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), effort-calibrated discipline (`low`/`medium`/`high`/`xhigh`/`max`), runtime duplicate-query & repetition-loop hardening, **event-driven auto-pipelining** (automatically launches a background reviewer in parallel when Executor transitions from edits into verification test/build commands + streams completed findings live mid-run), dirty-file delta tracking (zero double-audit), honest `incomplete` verdict handling, and automatic final consolidation before returning to the Planner:
   - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (default **`max`** with strict single-pass anti-loop guardrails).

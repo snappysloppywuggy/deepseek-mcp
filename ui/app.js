@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.6" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.9.7" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -209,8 +209,9 @@ function createFileIcon(filename) {
     );
     const t = createSvgEl("text", {
       x: "8",
-      y: "10.3",
+      y: "8.4",
       "text-anchor": "middle",
+      "dominant-baseline": "central",
       fill: "#5ec269",
       "font-size": "5.8",
       "font-weight": "700",
@@ -228,10 +229,11 @@ function createFileIcon(filename) {
     case "jsx": {
       const t = createSvgEl("text", {
         x: "8",
-        y: "11.6",
+        y: "8.5",
         "text-anchor": "middle",
+        "dominant-baseline": "central",
         fill: "#e5c03c",
-        "font-size": "9.4",
+        "font-size": "9.6",
         "font-weight": "700",
         "letter-spacing": "-0.4",
         "font-family": "system-ui, -apple-system, sans-serif",
@@ -246,10 +248,11 @@ function createFileIcon(filename) {
     case "tsx": {
       const t = createSvgEl("text", {
         x: "8",
-        y: "11.6",
+        y: "8.5",
         "text-anchor": "middle",
+        "dominant-baseline": "central",
         fill: "#4da6ff",
-        "font-size": "9.4",
+        "font-size": "9.6",
         "font-weight": "700",
         "letter-spacing": "-0.4",
         "font-family": "system-ui, -apple-system, sans-serif",
@@ -724,7 +727,7 @@ function renderToolRow(run, stepNum, tc) {
     container.appendChild(el("span", isErr ? "ag-verb ag-err" : "ag-verb", verb));
     container.appendChild(createFilePill(run, m));
     if (!isErr && (typeof m.added === "number" || typeof m.removed === "number")) {
-      if (m.kind !== "created" || m.removed > 0 || (Array.isArray(m.diffHunks) && m.diffHunks.length > 0)) {
+      if (m.kind !== "created" || (m.removed ?? 0) > 0) {
         const diffPill = el("span", "ag-diff-pill");
         diffPill.setAttribute("role", "button");
         diffPill.setAttribute("tabindex", "0");

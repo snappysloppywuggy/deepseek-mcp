@@ -159,6 +159,7 @@ test("agent.mjs isVerificationCommand detects test/build/audit runners and ignor
   assert.equal(isVerificationCommand('Write-Output "=== TEST ==="; go test -count=1 ./...'), true);
   assert.equal(isVerificationCommand("node scripts/ui-audit.mjs --only=staff --json"), true);
   assert.equal(isVerificationCommand("node --test pagination.test.cjs"), true);
+  assert.equal(isVerificationCommand("& 'C:\\Users\\alice\\.tools\\node\\node.exe' --test dryrun/*.test.mjs"), true);
   assert.equal(isVerificationCommand("npm test"), true);
   assert.equal(isVerificationCommand("npm run build"), true);
   assert.equal(isVerificationCommand("Select-String -Path *.test.cjs -Pattern 'go test'"), false);
@@ -288,7 +289,7 @@ test("live-state.mjs redacts secrets during live streaming and preserves reviewe
   assert.match(errInline.run.steps[0].thinking, /REDACTED_FIREWORKS_KEY/);
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.6 + cached UI", async () => {
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.7 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -322,7 +323,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.9.6");
+  assert.equal(msgs[0].result.serverInfo.version, "2.9.7");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);
