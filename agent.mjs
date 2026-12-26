@@ -45,6 +45,8 @@ const MAX_RECOVERY_RETRIES = 2;
 const CONTEXT_WARNING_TOKENS = 250000;
 const MAX_REVIEWERS_PER_RUN = 3;
 const REVIEWER_AWAIT_TIMEOUT_MS = 90000;
+const REVIEWER_DEEP_AWAIT_TIMEOUT_MS = 150000;
+const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 const SPAWN_REVIEWER_TOOL_DEF = {
   type: "function",
@@ -107,7 +109,8 @@ function buildAgentSystemPrompt(
   mode,
   maxSteps,
   extraSystemPrompt,
-  reviewTier = "off"
+  reviewTier = "off",
+  reviewerEffort = "high"
 ) {
   const osNote =
     process.platform === "win32"
@@ -143,7 +146,7 @@ function buildAgentSystemPrompt(
 
   if (reviewTier !== "off" && mode !== "read_only") {
     lines.push(
-      `11. Layer-3 Review Subagents (${reviewTier.toUpperCase()} mode, Reviewer effort=high): For multi-part tasks, after completing a cohesive section/module (e.g. backend changes, CSS layout pass, or a major file group), call \`spawn_reviewer\` with { label, files, focus, screenshots? } and IMMEDIATELY continue working on the next section while the reviewer audits in the background (max ${MAX_REVIEWERS_PER_RUN} per run). When you finish all sections, any pending reviewer findings will be delivered automatically for a final consolidation & fix pass before returning to the Planner.`
+      `11. Layer-3 Review Subagents (${reviewTier.toUpperCase()} mode, Reviewer effort=${reviewerEffort}): For multi-part tasks, after completing a cohesive section/module (e.g. backend changes, CSS layout pass, or a major file group), call \`spawn_reviewer\` with { label, files, focus, screenshots? } and IMMEDIATELY continue working on the next section while the reviewer audits in the background (max ${MAX_REVIEWERS_PER_RUN} per run). When you finish all sections, any pending reviewer findings will be delivered automatically for a final consolidation & fix pass before returning to the Planner.`
     );
   }
 
@@ -373,6 +376,7 @@ function formatRunSummary({
   workspaceRoot,
   mode,
   reviewTier,
+  reviewerEffort = "high",
   reviewerResults = [],
   stepsUsed,
   maxSteps,
@@ -394,7 +398,7 @@ function formatRunSummary({
   const recoveryTag = recoveryRetries > 0 ? ` | recoveries=${recoveryRetries}` : "";
   const tierTag =
     reviewTier && reviewTier !== "off"
-      ? ` | layer3=${reviewTier}(${reasoningEffort}->high, ${reviewerResults.length} reviewer${reviewerResults.length === 1 ? "" : "s"})`
+      ? ` | layer3=${reviewTier}(${reasoningEffort}->${reviewerEffort}, ${reviewerResults.length} reviewer${reviewerResults.length === 1 ? "" : "s"})`
       : "";
 
   const errEntries = Array.isArray(trace) ? trace.filter((e) => !e.ok) : [];
@@ -470,6 +474,7 @@ export async function runDeepseekAgent({
   workspaceDir,
   mode = "full",
   reviewTier = "spot",
+  reviewerEffort = "high",
   reviewerInstructions = null,
   sessionId = null,
   systemPrompt = null,
@@ -497,6 +502,15 @@ export async function runDeepseekAgent({
         : "spot";
   const effectiveExecutorEffort =
     effectiveReviewTier === "curve" ? "low" : reasoningEffort;
+  const rawReviewerEffort =
+    typeof reviewerEffort === "string" ? reviewerEffort.trim().toLowerCase() : "high";
+  const effectiveReviewerEffort = VALID_REVIEWER_EFFORTS.has(rawReviewerEffort)
+    ? rawReviewerEffort
+    : "high";
+  const reviewerAwaitTimeoutMs =
+    effectiveReviewerEffort === "max" || effectiveReviewerEffort === "xhigh"
+      ? REVIEWER_DEEP_AWAIT_TIMEOUT_MS
+      : REVIEWER_AWAIT_TIMEOUT_MS;
   const clampedMaxSteps = Math.max(1, Math.min(250, Number.isInteger(maxSteps) ? maxSteps : 100));
   const workspaceRoot = canonicalizeWorkspaceRoot(workspaceDir);
   const preloaded = preloadContextFiles(workspaceRoot, contextFiles);
@@ -517,6 +531,7 @@ export async function runDeepseekAgent({
     workspace_dir: workspaceRoot,
     mode: resolvedMode,
     review_tier: effectiveReviewTier,
+    reviewer_effort: effectiveReviewerEffort,
     session_id: sessionId,
     model,
     reasoning_effort: effectiveExecutorEffort,
@@ -534,6 +549,7 @@ export async function runDeepseekAgent({
     model,
     reasoningEffort: effectiveExecutorEffort,
     reviewTier: effectiveReviewTier,
+    reviewerEffort: effectiveReviewerEffort,
     maxSteps: clampedMaxSteps,
   });
 
@@ -587,7 +603,8 @@ export async function runDeepseekAgent({
         resolvedMode,
         clampedMaxSteps,
         systemPrompt,
-        effectiveReviewTier
+        effectiveReviewTier,
+        effectiveReviewerEffort
       ),
     },
   ];
@@ -628,7 +645,7 @@ export async function runDeepseekAgent({
       id: reviewerId,
       num,
       label: cleanLabel,
-      effort: "high",
+      effort: effectiveReviewerEffort,
       status: "running",
       verdict: null,
       issuesCount: 0,
@@ -653,8 +670,8 @@ export async function runDeepseekAgent({
       model: resolvedModel || model,
       fallbackModel,
       timeoutMs,
-      defaultMaxTokens: 16384,
-      effort: "high",
+      defaultMaxTokens: effectiveReviewerEffort === "max" || effectiveReviewerEffort === "xhigh" ? 32768 : 16384,
+      effort: effectiveReviewerEffort,
       reviewerInstructions: reviewerInstructions || "",
       onUsage: (u, revModel, revFallback) => {
         if (revFallback) fallbackUsed = true;
@@ -932,7 +949,7 @@ export async function runDeepseekAgent({
               });
               toolRes = {
                 ok: true,
-                output: `Layer-3 Review Subagent #${info.num} ('${info.label}', read-only, reasoning_effort=high, ${info.files.length} files) launched asynchronously in background. Continue with your next task section immediately; findings will be consolidated automatically before final wrap-up.`,
+                output: `Layer-3 Review Subagent #${info.num} ('${info.label}', read-only, reasoning_effort=${effectiveReviewerEffort}, ${info.files.length} files) launched asynchronously in background. Continue with your next task section immediately; findings will be consolidated automatically before final wrap-up.`,
                 meta: {
                   kind: "spawn_reviewer",
                   num: info.num,
@@ -1101,7 +1118,7 @@ export async function runDeepseekAgent({
           setLiveAction(runId, "Awaiting Layer-3 reviewers");
           await Promise.race([
             Promise.allSettled(pendingReviewerPromises),
-            new Promise((resolve) => setTimeout(resolve, REVIEWER_AWAIT_TIMEOUT_MS)),
+            new Promise((resolve) => setTimeout(resolve, reviewerAwaitTimeoutMs)),
           ]);
         }
 
@@ -1310,6 +1327,7 @@ export async function runDeepseekAgent({
     workspace_dir: workspaceRoot,
     mode: resolvedMode,
     review_tier: effectiveReviewTier,
+    reviewer_effort: effectiveReviewerEffort,
     reviewers_count: reviewerResults.length,
     session_id: sessionId,
     model_used: resolvedModel,
@@ -1365,6 +1383,7 @@ export async function runDeepseekAgent({
     workspaceRoot,
     mode: resolvedMode,
     reviewTier: effectiveReviewTier,
+    reviewerEffort: effectiveReviewerEffort,
     reviewerResults: [...reviewerResults].sort((a, b) => a.num - b.num),
     stepsUsed,
     maxSteps: clampedMaxSteps,

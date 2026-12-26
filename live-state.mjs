@@ -108,6 +108,7 @@ export function startLiveRun({
   model,
   reasoningEffort,
   reviewTier,
+  reviewerEffort,
   maxSteps,
 }) {
   const taskStr = typeof task === "string" ? task.trim() : "";
@@ -128,6 +129,7 @@ export function startLiveRun({
     model: model || "",
     reasoningEffort: reasoningEffort || "high",
     reviewTier: reviewTier || "off",
+    reviewerEffort: reviewerEffort || "high",
     reviewers: [],
     fallbackUsed: false,
     currentStep: 0,
@@ -474,6 +476,7 @@ export function getLiveRunSnapshot({
       model: run.model,
       reasoningEffort: run.reasoningEffort,
       reviewTier: run.reviewTier || "off",
+      reviewerEffort: run.reviewerEffort || "high",
       reviewers: Array.isArray(run.reviewers) ? run.reviewers.map((r) => ({ ...r })) : [],
       fallbackUsed: run.fallbackUsed,
       currentStep: run.currentStep,

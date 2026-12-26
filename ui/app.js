@@ -762,11 +762,12 @@ function render() {
   const toolCount = countAllTools(run);
   const changedCount = countChangedFiles(run);
   const u = run.usage || {};
+  const revEff = run.reviewerEffort || "high";
   const tierLabel =
     run.reviewTier === "spot"
-      ? `spot (${run.reasoningEffort || "high"}→high)`
+      ? `spot (${run.reasoningEffort || "high"}→${revEff})`
       : run.reviewTier === "curve"
-        ? "curve (low→high)"
+        ? `curve (low→${revEff})`
         : run.reasoningEffort || "high";
   const statsParts = [
     shortModel(run.model) + (run.fallbackUsed ? " (fb)" : ""),

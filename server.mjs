@@ -42,6 +42,7 @@ const FALLBACK_MODEL =
 
 const VALID_REASONING_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
 const VALID_REVIEW_TIERS = new Set(["spot", "curve", "off"]);
+const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 const rawReasoningEffort = (process.env.FIREWORKS_REASONING_EFFORT || "high").trim().toLowerCase();
 const DEFAULT_REASONING_EFFORT = VALID_REASONING_EFFORTS.has(rawReasoningEffort)
@@ -50,6 +51,11 @@ const DEFAULT_REASONING_EFFORT = VALID_REASONING_EFFORTS.has(rawReasoningEffort)
 
 const rawReviewTier = (process.env.FIREWORKS_REVIEW_TIER || "spot").trim().toLowerCase();
 const DEFAULT_REVIEW_TIER = VALID_REVIEW_TIERS.has(rawReviewTier) ? rawReviewTier : "spot";
+
+const rawReviewerEffort = (process.env.FIREWORKS_REVIEWER_EFFORT || "high").trim().toLowerCase();
+const DEFAULT_REVIEWER_EFFORT = VALID_REVIEWER_EFFORTS.has(rawReviewerEffort)
+  ? rawReviewerEffort
+  : "high";
 
 const parsedMaxTokens = Number.parseInt(process.env.FIREWORKS_MAX_TOKENS || "32768", 10);
 const DEFAULT_MAX_TOKENS =
@@ -163,7 +169,12 @@ const TOOLS = [
         review_tier: {
           type: "string",
           enum: ["spot", "curve", "off"],
-          description: `3-Layer Looped Review mode (default: '${DEFAULT_REVIEW_TIER}' in full/edit mode; auto-off in read_only). 'spot' = Executor high + async Layer-3 Review Subagents high; 'curve' = Executor low + Reviewer high; 'off' = disable Layer-3 reviewers.`,
+          description: `3-Layer Looped Review mode (default: '${DEFAULT_REVIEW_TIER}' in full/edit mode; auto-off in read_only). 'spot' = Executor high + async Layer-3 Review Subagents; 'curve' = Executor low + async Layer-3 Review Subagents; 'off' = disable Layer-3 reviewers.`,
+        },
+        reviewer_effort: {
+          type: "string",
+          enum: ["low", "medium", "high", "xhigh", "max"],
+          description: `Reasoning effort for Layer-3 Review Subagents (default: '${DEFAULT_REVIEWER_EFFORT}'). Automatically applies effort-specific review rules—use 'max' for critical security/auth/financial or complex cross-file audits (strict anti-loop & single-pass guardrails enforced).`,
         },
         reviewer_instructions: {
           type: "string",
@@ -740,6 +751,11 @@ async function handleRunDeepseekAgent(args, progressToken) {
   const rawArgTier =
     typeof args?.review_tier === "string" ? args.review_tier.trim().toLowerCase() : "";
   const reviewTier = VALID_REVIEW_TIERS.has(rawArgTier) ? rawArgTier : DEFAULT_REVIEW_TIER;
+  const rawArgRevEffort =
+    typeof args?.reviewer_effort === "string" ? args.reviewer_effort.trim().toLowerCase() : "";
+  const reviewerEffort = VALID_REVIEWER_EFFORTS.has(rawArgRevEffort)
+    ? rawArgRevEffort
+    : DEFAULT_REVIEWER_EFFORT;
   const reviewerInstructions =
     typeof args?.reviewer_instructions === "string" && args.reviewer_instructions.trim().length > 0
       ? args.reviewer_instructions
@@ -781,6 +797,7 @@ async function handleRunDeepseekAgent(args, progressToken) {
       workspaceDir: args?.workspace_dir,
       mode,
       reviewTier,
+      reviewerEffort,
       reviewerInstructions,
       sessionId,
       systemPrompt,
@@ -891,7 +908,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.9.0",
+            version: "2.9.1",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,

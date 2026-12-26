@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   callFireworksChatStream,
+  detectRawDsmlLeak,
+  detectRepetitionLoop,
   estimateFireworksCost,
   resolveMaxTokens,
   resolveSampling,
@@ -71,7 +73,38 @@ function captureScopedDiff(workspaceRoot, files = []) {
   return redacted;
 }
 
-function buildReviewerSystemPrompt(workspaceRoot, maxSteps, reviewerInstructions = "") {
+export function buildEffortDisciplineRules(effort = "high") {
+  const level = String(effort || "high").trim().toLowerCase();
+  if (level === "low" || level === "medium") {
+    return [
+      `Reasoning discipline (effort=${level} — fast tactical audit):`,
+      "- Stay sharp and fast: prioritize obvious logic bugs, broken imports/symbols, missing callers, and clear acceptance-criteria misses.",
+      "- Avoid deep speculative multi-file dives; finish and emit your VERDICT within 1-3 steps.",
+    ].join("\n");
+  }
+  if (level === "xhigh" || level === "max") {
+    return [
+      `Reasoning discipline (effort=${level} — deep adversarial audit with STRICT ANTI-LOOP GUARDRAILS):`,
+      "- Use your high reasoning budget to catch subtle race conditions, edge cases, state/cache bugs, cross-layer route/CSP mismatches, and security/auth/financial invariant breaks.",
+      "- STRICT SINGLE-PASS VERIFICATION: Never re-read the same file/line range or repeat the same grep_search twice. Once a fact is verified, lock it in and advance.",
+      "- ZERO CIRCULAR SELF-DOUBT: Test each hypothesis ONCE against concrete code evidence. Confirmed defect -> record it immediately; disproved -> drop it permanently. Never loop with 'wait, let me re-check again...'.",
+      "- BOUNDED REASONING & STEP BUDGET: Organize reasoning cleanly by file/risk without restating the diff. Spend at most 1-3 tool steps fetching missing cross-file context, then IMMEDIATELY emit VERDICT: CLEAN or VERDICT: ISSUES_FOUND.",
+      "- No perfectionist nitpicking: ignore stylistic/formatting opinions and never burn extra steps when no real defect remains.",
+    ].join("\n");
+  }
+  return [
+    `Reasoning discipline (effort=${level} — balanced deep audit):`,
+    "- Verify diff + cross-file callers, route/CSP allowlists, edge cases, and layout/visual constraints.",
+    "- Do not re-read already-checked files or repeat identical searches; commit to your VERDICT within 2-5 steps once evidence is clear.",
+  ].join("\n");
+}
+
+function buildReviewerSystemPrompt(
+  workspaceRoot,
+  maxSteps,
+  reviewerInstructions = "",
+  effort = "high"
+) {
   const lines = [
     "You are a Layer-3 Independent Code & Visual Review Subagent (READ-ONLY) powered by DeepSeek V4.1 Flash 1214.",
     `Workspace root: ${workspaceRoot}`,
@@ -85,6 +118,8 @@ function buildReviewerSystemPrompt(workspaceRoot, maxSteps, reviewerInstructions
     "2. Cross-file regressions: renamed symbols/exports with missed callers, missing imports, or newly injected static JS/CSS assets missing from backend route/CSP allowlists (causing 404 or redirect loops on login/public pages).",
     "3. CSS/Layout defects: unintended element resizing, overflow/clipping, broken sticky/flex/grid constraints, or responsive breakpoint regressions. If screenshots are attached or listed, inspect them visually.",
     "4. Strict adherence to the task's acceptance criteria and negative boundaries (no unrequested scope creep or decorative bloat).",
+    "",
+    buildEffortDisciplineRules(effort),
     "",
     "Rules:",
     "- You are STRICTLY READ-ONLY. Never attempt to edit files or run shell commands.",
@@ -148,12 +183,20 @@ export async function runReviewSubagent({
 }) {
   const startMs = Date.now();
   const reviewerId = `${parentRunId}:rev-${reviewerNum}`;
+  const normalizedEffort = ["low", "medium", "high", "xhigh", "max"].includes(
+    String(effort || "").trim().toLowerCase()
+  )
+    ? String(effort).trim().toLowerCase()
+    : "high";
+  const isDeepEffort = normalizedEffort === "max" || normalizedEffort === "xhigh";
+  const effortTokenCap = isDeepEffort ? 32768 : normalizedEffort === "low" ? 8192 : 16384;
+  const effortTimeoutCap = isDeepEffort ? 180000 : normalizedEffort === "low" ? 90000 : 120000;
   const tools = getToolDefinitions("read_only");
-  const sampling = resolveSampling({ reasoningEffort: effort });
+  const sampling = resolveSampling({ reasoningEffort: normalizedEffort });
   const resolvedMaxTokens = resolveMaxTokens({
-    requestedMaxTokens: Math.min(defaultMaxTokens, 16384),
-    defaultMaxTokens: 16384,
-    reasoningEffort: effort,
+    requestedMaxTokens: Math.max(Math.min(defaultMaxTokens, effortTokenCap), effortTokenCap),
+    defaultMaxTokens: effortTokenCap,
+    reasoningEffort: normalizedEffort,
   });
   const toolCtx = {
     workspaceRoot,
@@ -218,7 +261,12 @@ export async function runReviewSubagent({
   const messages = [
     {
       role: "system",
-      content: buildReviewerSystemPrompt(workspaceRoot, REVIEWER_MAX_STEPS, reviewerInstructions),
+      content: buildReviewerSystemPrompt(
+        workspaceRoot,
+        REVIEWER_MAX_STEPS,
+        reviewerInstructions,
+        normalizedEffort
+      ),
     },
     { role: "user", content: userContent },
   ];
@@ -228,7 +276,7 @@ export async function runReviewSubagent({
     reviewer_id: reviewerId,
     reviewer_num: reviewerNum,
     label,
-    effort,
+    effort: normalizedEffort,
     files: Array.isArray(files) ? files.slice(0, 12) : [],
     screenshots_count: Array.isArray(screenshots) ? screenshots.length : 0,
   });
@@ -237,11 +285,15 @@ export async function runReviewSubagent({
   let finalReport = "";
   let resolvedModel = model;
   let totalCost = 0;
+  let forceVerdictNext = false;
+  let recoveryRetries = 0;
+  const seenToolSigs = new Set();
+  let consecutiveDupBatches = 0;
 
   try {
     for (let step = 1; step <= REVIEWER_MAX_STEPS; step += 1) {
       stepsUsed = step;
-      const isLastStep = step === REVIEWER_MAX_STEPS;
+      const isLastStep = step === REVIEWER_MAX_STEPS || forceVerdictNext;
       const payload = {
         model,
         messages: isLastStep
@@ -250,14 +302,14 @@ export async function runReviewSubagent({
               {
                 role: "user",
                 content:
-                  "Final step reached. Do NOT call any more tools. Output your concise VERDICT: CLEAN or VERDICT: ISSUES_FOUND report now.",
+                  "Final verdict step: do NOT call any more tools and do NOT re-analyze already checked files. Output your concise VERDICT: CLEAN or VERDICT: ISSUES_FOUND report right now.",
               },
             ]
           : messages,
         ...(isLastStep ? {} : { tools, parallel_tool_calls: true }),
         temperature: sampling.temperature,
         max_tokens: resolvedMaxTokens,
-        reasoning_effort: effort,
+        reasoning_effort: normalizedEffort,
       };
       if (sampling.top_p !== undefined) {
         payload.top_p = sampling.top_p;
@@ -266,7 +318,7 @@ export async function runReviewSubagent({
       const res = await callFireworksChatStream({
         baseUrl,
         apiKey,
-        timeoutMs: Math.min(timeoutMs, 120000),
+        timeoutMs: Math.min(timeoutMs, effortTimeoutCap),
         payload,
         cacheKey: `rev:${reviewerId}`,
         fallbackModel,
@@ -286,6 +338,22 @@ export async function runReviewSubagent({
 
       const toolCalls = Array.isArray(res.message?.tool_calls) ? res.message.tool_calls : [];
       const sanitized = sanitizeContent(res.message?.content, res.message?.reasoning_content);
+      const hasLoop =
+        detectRepetitionLoop(sanitized.reasoning) || detectRepetitionLoop(sanitized.content);
+      const hasDsml = detectRawDsmlLeak(sanitized.content);
+
+      if ((hasLoop || hasDsml) && recoveryRetries < 1 && step < REVIEWER_MAX_STEPS) {
+        recoveryRetries += 1;
+        forceVerdictNext = true;
+        logEvent("reviewer_recovery", {
+          run_id: parentRunId,
+          reviewer_id: reviewerId,
+          step,
+          effort: normalizedEffort,
+          reason: hasLoop ? "repetition_loop" : "dsml_leak",
+        });
+        continue;
+      }
 
       if (toolCalls.length > 0 && !isLastStep) {
         const assistantMsg = {
@@ -299,9 +367,38 @@ export async function runReviewSubagent({
         messages.push(assistantMsg);
 
         const attachedImages = [];
+        let dupCount = 0;
         for (const tc of toolCalls) {
           const tName = tc.function?.name || "";
           const rawArgs = tc.function?.arguments ?? "{}";
+          let sigArgs = typeof rawArgs === "string" ? rawArgs.trim() : JSON.stringify(rawArgs || {});
+          try {
+            const parsed = typeof rawArgs === "string" ? JSON.parse(rawArgs) : rawArgs;
+            if (parsed && typeof parsed === "object") {
+              sigArgs = JSON.stringify(
+                Object.keys(parsed)
+                  .sort()
+                  .reduce((acc, k) => {
+                    acc[k] = parsed[k];
+                    return acc;
+                  }, {})
+              );
+            }
+          } catch {
+            // keep raw string
+          }
+          const sig = `${tName}:${sigArgs}`;
+          if (seenToolSigs.has(sig)) {
+            dupCount += 1;
+            messages.push({
+              role: "tool",
+              tool_call_id: tc.id,
+              content:
+                "[Anti-loop] Duplicate read-only query already executed earlier in this review. Reuse the result already in context and move to the next check or emit your VERDICT now.",
+            });
+            continue;
+          }
+          seenToolSigs.add(sig);
           const execRes = await executeWorkspaceTool(tName, rawArgs, toolCtx);
           messages.push({
             role: "tool",
@@ -311,6 +408,14 @@ export async function runReviewSubagent({
           if (execRes.attachedImage) {
             attachedImages.push(execRes.attachedImage);
           }
+        }
+        if (dupCount === toolCalls.length) {
+          consecutiveDupBatches += 1;
+          if (consecutiveDupBatches >= 2) {
+            forceVerdictNext = true;
+          }
+        } else {
+          consecutiveDupBatches = 0;
         }
         if (attachedImages.length > 0) {
           messages.push({
@@ -342,7 +447,7 @@ export async function runReviewSubagent({
       reviewer_id: reviewerId,
       reviewer_num: reviewerNum,
       label,
-      effort,
+      effort: normalizedEffort,
       status: "completed",
       verdict,
       issues_count: issuesCount,
@@ -355,7 +460,7 @@ export async function runReviewSubagent({
       id: reviewerId,
       num: reviewerNum,
       label,
-      effort,
+      effort: normalizedEffort,
       status: "completed",
       verdict,
       issuesCount,
@@ -374,7 +479,7 @@ export async function runReviewSubagent({
       reviewer_id: reviewerId,
       reviewer_num: reviewerNum,
       label,
-      effort,
+      effort: normalizedEffort,
       status: "error",
       verdict: "error",
       issues_count: 0,
@@ -387,7 +492,7 @@ export async function runReviewSubagent({
       id: reviewerId,
       num: reviewerNum,
       label,
-      effort,
+      effort: normalizedEffort,
       status: "error",
       verdict: "error",
       issuesCount: 0,
