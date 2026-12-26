@@ -13,7 +13,9 @@
   --warn: var(--color-text-warning, #d29922);
   --info: var(--color-text-info, #58a6ff);
   --font: var(--font-sans, "Inter", "Segoe UI", system-ui, -apple-system, sans-serif);
-  --mono: ui-monospace, "Cascadia Code", "Fira Code", Consolas, monospace;
+  --mono: var(--font-mono, ui-monospace, "Cascadia Code", "Fira Code", Consolas, monospace);
+  --step-size: var(--font-text-sm-size, calc(var(--font-text-md-size, 16px) * 0.875));
+  --step-sub-size: calc(var(--step-size) - 1px);
 }
 
 * {
@@ -27,9 +29,9 @@ body {
   background: transparent;
   color: var(--fg-2);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -67,7 +69,7 @@ body {
   align-items: center;
   justify-content: flex-start;
   gap: 5px;
-  padding: 3px 6px;
+  padding: 4px 6px;
   background: transparent;
   color: var(--fg-2);
   border: none;
@@ -75,9 +77,9 @@ body {
   cursor: pointer;
   text-align: left;
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   transition: background-color 0.12s ease, color 0.12s ease;
 }
 
@@ -196,8 +198,13 @@ body {
 .ag-feed {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   padding-left: 10px;
+}
+
+.ag-feed.has-top-fade {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.35) 14px, #000 32px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, rgba(0, 0, 0, 0.35) 14px, #000 32px, #000 100%);
 }
 
 .ag-feed > * {
@@ -215,7 +222,7 @@ body {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 3.5px 6px;
+  padding: 4px 6px;
   margin: 0;
   background: transparent;
   color: var(--fg-2);
@@ -224,9 +231,9 @@ body {
   cursor: pointer;
   text-align: left;
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   transition: background-color 0.12s ease, box-shadow 0.12s ease;
 }
 
@@ -272,7 +279,7 @@ body {
   background: transparent;
   color: var(--fg-2);
   font-family: var(--font);
-  font-size: 12.5px;
+  font-size: var(--step-sub-size);
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
@@ -284,7 +291,7 @@ body {
 .ag-verb {
   color: var(--fg-2);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   flex-shrink: 0;
 }
 
@@ -300,12 +307,12 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 0 4px;
-  margin: 0 -2px;
+  padding: 1px 4px;
+  margin: 0 -4px;
   border-radius: 5px;
   cursor: pointer;
   max-width: 74%;
-  line-height: 1.4;
+  line-height: 1.45;
   transition: background 0.12s ease;
 }
 
@@ -317,18 +324,19 @@ body {
 }
 
 .ag-file-icon {
-  width: 15px;
-  height: 15px;
+  width: 1.05em;
+  height: 1.05em;
   flex-shrink: 0;
   display: block;
+  transform: translateY(0.5px);
 }
 
 .ag-file {
   color: var(--fg-file);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -337,9 +345,9 @@ body {
 .ag-range {
   color: var(--fg-2);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   flex-shrink: 0;
 }
 
@@ -352,12 +360,12 @@ body {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 4px;
-  margin-left: 2px;
+  gap: 3px;
+  padding: 1px 4px;
+  margin: 0 -4px 0 3px;
   border-radius: 5px;
   cursor: pointer;
-  line-height: 1.4;
+  line-height: 1.45;
   transition: background 0.12s ease;
 }
 
@@ -389,9 +397,9 @@ body {
 .ag-cmd {
   color: var(--fg-2);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -401,27 +409,27 @@ body {
 .ag-muted {
   color: var(--fg-3);
   font-family: var(--font);
-  font-size: 12.5px;
+  font-size: var(--step-sub-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   flex-shrink: 0;
 }
 
 .ag-add {
   color: var(--ok);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-sub-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   flex-shrink: 0;
 }
 
 .ag-del {
   color: var(--err);
   font-family: var(--font);
-  font-size: 13px;
+  font-size: var(--step-sub-size);
   font-weight: 400;
-  line-height: 1.4;
+  line-height: 1.45;
   flex-shrink: 0;
 }
 
@@ -545,7 +553,7 @@ body {
 .response-box pre code { padding: 0; background: transparent; }
 
 .shell:not(.monitor) .ag-feed {
-  max-height: 440px;
+  max-height: 465px;
   overflow-y: auto;
   padding-right: 4px;
 }
@@ -600,7 +608,7 @@ body::-webkit-scrollbar-thumb,
   font-family: var(--mono);
   font-size: 11px;
   color: var(--fg-3);
-  padding: 6px 8px 2px 8px;
+  padding: 6px 6px 2px 6px;
   margin: 0;
   line-height: 1.5;
   word-break: break-word;

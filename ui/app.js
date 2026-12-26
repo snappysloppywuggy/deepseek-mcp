@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.7" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.9.8" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -229,13 +229,13 @@ function createFileIcon(filename) {
     case "jsx": {
       const t = createSvgEl("text", {
         x: "8",
-        y: "8.5",
+        y: "8.4",
         "text-anchor": "middle",
         "dominant-baseline": "central",
         fill: "#e5c03c",
-        "font-size": "9.6",
+        "font-size": "10.6",
         "font-weight": "700",
-        "letter-spacing": "-0.4",
+        "letter-spacing": "-0.45",
         "font-family": "system-ui, -apple-system, sans-serif",
       });
       t.textContent = "JS";
@@ -248,13 +248,13 @@ function createFileIcon(filename) {
     case "tsx": {
       const t = createSvgEl("text", {
         x: "8",
-        y: "8.5",
+        y: "8.4",
         "text-anchor": "middle",
         "dominant-baseline": "central",
         fill: "#4da6ff",
-        "font-size": "9.6",
+        "font-size": "10.6",
         "font-weight": "700",
-        "letter-spacing": "-0.4",
+        "letter-spacing": "-0.45",
         "font-family": "system-ui, -apple-system, sans-serif",
       });
       t.textContent = "TS";
@@ -869,8 +869,12 @@ function render() {
     return;
   }
 
-  // Chronological Antigravity-style feed (#gambar 2)
+  // Chronological Antigravity-style feed with smooth top fade on scroll
   const feed = attachAutoHideScrollbar(el("div", "ag-feed"));
+  const syncTopFade = () => {
+    feed.classList.toggle("has-top-fade", feed.scrollTop > 2);
+  };
+  feed.addEventListener("scroll", syncTopFade, { passive: true });
   const steps = Array.isArray(run.steps) ? run.steps : [];
 
   for (const s of steps) {
@@ -1067,6 +1071,7 @@ function render() {
   if (prevFeedScrollTop > 0) {
     feed.scrollTop = prevFeedScrollTop;
   }
+  syncTopFade();
 }
 
 function stopTimers() {
