@@ -47,7 +47,10 @@ export function captureScopedDiff(workspaceRoot, files = []) {
 
   let diffText = "";
   try {
-    const args = relFiles.length > 0 ? ["diff", "--", ...relFiles] : ["diff"];
+    const args =
+      relFiles.length > 0
+        ? ["-c", "safe.directory=*", "diff", "--", ...relFiles]
+        : ["-c", "safe.directory=*", "diff"];
     const out = execFileSync("git", args, {
       cwd: workspaceRoot,
       timeout: 4000,

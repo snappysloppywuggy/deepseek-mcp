@@ -41,7 +41,7 @@ const MAX_READ_LINES = 400;
 const MAX_READ_CHARS = 40000;
 const MAX_CMD_OUTPUT_CHARS = 16000;
 const MIN_CMD_TIMEOUT_MS = 1000;
-const MAX_CMD_TIMEOUT_MS = 180000;
+const MAX_CMD_TIMEOUT_MS = 300000;
 
 const DESTRUCTIVE_CMD_PATTERNS = [
   /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)\s+(\/|~|\*|[a-zA-Z]:\\)/i,
@@ -712,7 +712,7 @@ const ALL_TOOL_DEFINITIONS = [
           },
           timeout_ms: {
             type: "integer",
-            description: "Timeout in milliseconds between 1000 and 180000 (default: 60000).",
+            description: "Timeout in milliseconds between 1000 and 300000 (default: 60000). Pass 240000-300000 directly for slow full test suites instead of detaching with Start-Sleep.",
           },
         },
         required: ["command"],
