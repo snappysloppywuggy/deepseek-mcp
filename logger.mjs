@@ -373,6 +373,7 @@ export function inspectLogs({
   const recoveries = [];
   const reviewerEnds = [];
   const reviewerRecoveries = [];
+  let autoPipelinedReviewers = 0;
 
   for (const ev of events) {
     switch (ev.type) {
@@ -393,6 +394,9 @@ export function inspectLogs({
         break;
       case "reviewer_recovery":
         reviewerRecoveries.push(ev);
+        break;
+      case "reviewer_auto_pipeline":
+        autoPipelinedReviewers += 1;
         break;
       default:
         break;
@@ -472,6 +476,9 @@ export function inspectLogs({
   if (reviewerEnds.length > 0) {
     const revClean = reviewerEnds.filter((r) => r.verdict === "clean").length;
     const revIssues = reviewerEnds.filter((r) => r.verdict === "issues_found").length;
+    const revIncomplete = reviewerEnds.filter(
+      (r) => r.verdict === "incomplete" || r.status === "incomplete"
+    ).length;
     const revErr = reviewerEnds.filter((r) => r.status === "error" || r.verdict === "error").length;
     const revTotalFlagged = reviewerEnds.reduce(
       (acc, r) => acc + (typeof r.issues_count === "number" ? r.issues_count : 0),
@@ -482,7 +489,7 @@ export function inspectLogs({
       0
     );
     lines.push(
-      `- Layer-3 Reviewers: **${reviewerEnds.length}** audits (clean=${revClean}, issues_found=${revIssues}, error=${revErr}, recoveries=${reviewerRecoveries.length}) | issues flagged=${revTotalFlagged} | reviewer cost=$${revCost.toFixed(5)}`
+      `- Layer-3 Reviewers: **${reviewerEnds.length}** audits (clean=${revClean}, issues_found=${revIssues}, incomplete=${revIncomplete}, error=${revErr}, auto_pipelined=${autoPipelinedReviewers}, recoveries=${reviewerRecoveries.length}) | issues flagged=${revTotalFlagged} | reviewer cost=$${revCost.toFixed(5)}`
     );
   }
 

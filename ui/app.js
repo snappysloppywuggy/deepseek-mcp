@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.4" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.9.5" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -713,6 +713,7 @@ function render() {
 
       const isRevRunning = rev.status === "running";
       const isRevErr = rev.status === "error" || rev.verdict === "error";
+      const isRevIncomplete = rev.status === "incomplete" || rev.verdict === "incomplete";
       const hasIssues = rev.verdict === "issues_found";
       btn.appendChild(el("span", isRevErr ? "ag-verb ag-err" : "ag-verb", `Reviewer #${rev.num}`));
       btn.appendChild(el("span", "ag-file", rev.label || "diff audit"));
@@ -722,10 +723,21 @@ function render() {
         ? `(${revEffLabel}) · Reviewing...`
         : isRevErr
           ? `(${revEffLabel}) · Error`
-          : hasIssues
-            ? `(${revEffLabel}) · ${rev.issuesCount || 1} issue${(rev.issuesCount || 1) === 1 ? "" : "s"}`
-            : `(${revEffLabel}) · Clean`;
-      btn.appendChild(el("span", hasIssues ? "ag-del" : isRevRunning ? "ag-muted" : "ag-add", statusText));
+          : isRevIncomplete
+            ? `(${revEffLabel}) · Incomplete`
+            : hasIssues
+              ? `(${revEffLabel}) · ${rev.issuesCount || 1} issue${(rev.issuesCount || 1) === 1 ? "" : "s"}`
+              : `(${revEffLabel}) · Clean`;
+      const statusCls = hasIssues
+        ? "ag-del"
+        : isRevRunning
+          ? "ag-muted"
+          : isRevIncomplete
+            ? "ag-warn"
+            : isRevErr
+              ? "ag-err"
+              : "ag-add";
+      btn.appendChild(el("span", statusCls, statusText));
 
       if (!isRevRunning && typeof rev.durationMs === "number" && rev.durationMs > 0) {
         btn.appendChild(el("span", "ag-muted", formatSeconds(rev.durationMs)));
@@ -1020,9 +1032,10 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function boot() {
+  const connectPromise = app.connect().catch(() => null);
   render();
+  await connectPromise;
   try {
-    await app.connect();
     const ctx = app.getHostContext();
     if (ctx?.theme) applyDocumentTheme(ctx.theme);
     if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);

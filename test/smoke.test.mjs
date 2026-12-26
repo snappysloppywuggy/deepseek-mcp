@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { partitionToolCallsIntoWaves } from "../agent.mjs";
+import { isVerificationCommand, partitionToolCallsIntoWaves } from "../agent.mjs";
 import {
   cleanThoughtTldr,
   detectRepetitionLoop,
@@ -15,7 +15,9 @@ import {
 } from "../fireworks.mjs";
 import {
   appendLiveDelta,
+  finishLiveRun,
   getLiveRunSnapshot,
+  markLiveStepDone,
   startLiveRun,
   startLiveStep,
   upsertLiveReviewer,
@@ -152,7 +154,20 @@ test("agent.mjs wave scheduler preserves dependencies while parallelizing indepe
   assert.equal(wCmd.length, 3);
 });
 
-test("reviewer.mjs effort-aware rules & verdict parsing", () => {
+test("agent.mjs isVerificationCommand detects test/build/audit runners and ignores read-only shell commands", () => {
+  assert.equal(isVerificationCommand("$env:GOFLAGS='-buildvcs=false'; go test -count=1 ./..."), true);
+  assert.equal(isVerificationCommand('Write-Output "=== TEST ==="; go test -count=1 ./...'), true);
+  assert.equal(isVerificationCommand("node scripts/ui-audit.mjs --only=staff --json"), true);
+  assert.equal(isVerificationCommand("node --test pagination.test.cjs"), true);
+  assert.equal(isVerificationCommand("npm test"), true);
+  assert.equal(isVerificationCommand("npm run build"), true);
+  assert.equal(isVerificationCommand("Select-String -Path *.test.cjs -Pattern 'go test'"), false);
+  assert.equal(isVerificationCommand("git status --short; git log -1 --oneline"), false);
+  assert.equal(isVerificationCommand("Get-ChildItem -Recurse -File"), false);
+  assert.equal(isVerificationCommand(""), false);
+});
+
+test("reviewer.mjs effort-aware rules & verdict parsing (including incomplete/empty)", () => {
   assert.match(buildEffortDisciplineRules("low"), /tactical audit/i);
   assert.match(buildEffortDisciplineRules("high"), /balanced deep audit/i);
   const maxRules = buildEffortDisciplineRules("max");
@@ -167,6 +182,11 @@ test("reviewer.mjs effort-aware rules & verdict parsing", () => {
     parseReviewerVerdict("VERDICT: ISSUES_FOUND\n1. HIGH foo\n2. MEDIUM bar"),
     { verdict: "issues_found", issuesCount: 2 }
   );
+  assert.deepEqual(parseReviewerVerdict(""), { verdict: "incomplete", issuesCount: 0 });
+  assert.deepEqual(parseReviewerVerdict("VERDICT: INCOMPLETE\nToken cap reached."), {
+    verdict: "incomplete",
+    issuesCount: 0,
+  });
 });
 
 test("fireworks.mjs formatting, thought cleanup, and output hardening", () => {
@@ -222,9 +242,53 @@ test("live-state.mjs redacts secrets during live streaming and preserves reviewe
   assert.doesNotMatch(snap.run.liveReasoning, /fw_abcdef1234567890abcd/);
   assert.match(snap.run.liveReasoning, /REDACTED_FIREWORKS_KEY/);
   assert.doesNotMatch(snap.run.steps[0].thinking, /fw_abcdef1234567890abcd/);
+
+  // Compact completed inline snapshot strips redundant raw thinking/finalText while monitor retains them
+  markLiveStepDone("smoke-live-1", 1, {
+    content: "Draft text",
+    reasoning: "Long raw reasoning ".repeat(200),
+    thinkingSummary: "Checked env secret handling.",
+    thinkingDurationMs: 1200,
+  });
+  finishLiveRun("smoke-live-1", {
+    status: "completed",
+    finalText: "Full final response for monitor",
+    files: { created: [], modified: ["a.js"], deleted: [] },
+    gitDiffStat: "a.js | 2 +-",
+  });
+  const inlineSnap = getLiveRunSnapshot({ runId: "smoke-live-1", strict: true, surface: "inline" });
+  assert.equal(inlineSnap.run.steps[0].thinkingSummary, "Checked env secret handling.");
+  assert.equal(inlineSnap.run.steps[0].thinking, "");
+  assert.equal(inlineSnap.run.steps[0].content, "");
+  assert.equal(inlineSnap.run.finalText, "");
+  assert.equal(inlineSnap.run.gitDiffStat, "");
+
+  const monitorSnap = getLiveRunSnapshot({ runId: "smoke-live-1", strict: true, surface: "monitor" });
+  assert.equal(monitorSnap.run.finalText, "Full final response for monitor");
+  assert.equal(monitorSnap.run.gitDiffStat, "a.js | 2 +-");
+  assert.ok(monitorSnap.run.steps[0].thinking.length > 50);
+
+  // Mid-step error fallback thinking without thinkingSummary must still redact secrets
+  startLiveRun({
+    runId: "smoke-err-1",
+    task: "err test",
+    workspaceDir: REPO_ROOT,
+    mode: "full",
+    model: "deepseek-v4p1-flash-1214-ultrafast",
+    maxSteps: 5,
+  });
+  startLiveStep("smoke-err-1", 1);
+  appendLiveDelta("smoke-err-1", 1, {
+    type: "reasoning",
+    delta: "Crash near fw_secretcrashkey12345678",
+  });
+  finishLiveRun("smoke-err-1", { status: "error", error: "boom" });
+  const errInline = getLiveRunSnapshot({ runId: "smoke-err-1", strict: true, surface: "inline" });
+  assert.doesNotMatch(errInline.run.steps[0].thinking, /fw_secretcrashkey12345678/);
+  assert.match(errInline.run.steps[0].thinking, /REDACTED_FIREWORKS_KEY/);
 });
 
-test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.4 + review_tier + default reviewer_effort=max", async () => {
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.5 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -243,6 +307,14 @@ test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.4 + review_tier + d
   proc.stdin.write(
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n"
   );
+  proc.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "resources/read",
+      params: { uri: "ui://deepseek/live.html" },
+    }) + "\n"
+  );
   proc.stdin.end();
   await new Promise((resolve) => proc.on("close", resolve));
 
@@ -250,7 +322,7 @@ test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.4 + review_tier + d
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.9.4");
+  assert.equal(msgs[0].result.serverInfo.version, "2.9.5");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);
@@ -263,4 +335,5 @@ test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.4 + review_tier + d
   ]);
   assert.match(ds.inputSchema.properties.reviewer_effort.description, /default: 'max'/i);
   assert.ok(ds.inputSchema.properties.reviewer_instructions);
+  assert.match(msgs[2].result.contents[0].text, /window\.__DS_SURFACE__="inline"/);
 });

@@ -28,6 +28,37 @@ const LIVE_UI_META = {
   "com.google.antigravity/ui": { scrollable: false },
 };
 
+let cachedUiMtimeMs = -1;
+let cachedUiHtml = { inline: "", monitor: "" };
+
+function getCachedUiHtml(surface) {
+  const key = surface === "monitor" ? "monitor" : "inline";
+  try {
+    const stat = fs.statSync(LIVE_UI_PATH);
+    if (stat.mtimeMs !== cachedUiMtimeMs || !cachedUiHtml[key]) {
+      const baseHtml = fs.readFileSync(LIVE_UI_PATH, "utf8");
+      cachedUiHtml = {
+        inline: baseHtml.replace(
+          "</head>",
+          `<script>window.__DS_SURFACE__="inline";</script></head>`
+        ),
+        monitor: baseHtml.replace(
+          "</head>",
+          `<script>window.__DS_SURFACE__="monitor";</script></head>`
+        ),
+      };
+      cachedUiMtimeMs = stat.mtimeMs;
+    }
+    return cachedUiHtml[key];
+  } catch {
+    const baseHtml = fs.readFileSync(LIVE_UI_PATH, "utf8");
+    return baseHtml.replace(
+      "</head>",
+      `<script>window.__DS_SURFACE__=${JSON.stringify(key)};</script></head>`
+    );
+  }
+}
+
 const BASE_URL = (
   process.env.FIREWORKS_BASE_URL || "https://api.fireworks.ai/inference/v1"
 ).replace(/\/+$/, "");
@@ -910,7 +941,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.9.4",
+            version: "2.9.5",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,
@@ -949,11 +980,7 @@ async function handleRequest(msg) {
           return;
         }
         const surface = uri === MONITOR_UI_URI ? "monitor" : "inline";
-        const baseHtml = fs.readFileSync(LIVE_UI_PATH, "utf8");
-        const html = baseHtml.replace(
-          "</head>",
-          `<script>window.__DS_SURFACE__=${JSON.stringify(surface)};</script></head>`
-        );
+        const html = getCachedUiHtml(surface);
         sendResult(id, {
           contents: [
             {

@@ -141,6 +141,9 @@ function buildReviewerSystemPrompt(
 
 export function parseReviewerVerdict(reportText) {
   const text = String(reportText || "").trim();
+  if (!text || /^\s*VERDICT\s*:\s*INCOMPLETE\b/im.test(text)) {
+    return { verdict: "incomplete", issuesCount: 0 };
+  }
   const hasIssuesHeader = /^\s*VERDICT\s*:\s*ISSUES_FOUND\b/im.test(text);
   const hasCleanHeader = /^\s*VERDICT\s*:\s*CLEAN\b/im.test(text);
   let verdict = "clean";
@@ -287,6 +290,7 @@ export async function runReviewSubagent({
   let resolvedModel = model;
   let totalCost = 0;
   let forceVerdictNext = false;
+  let forcedVerdict = false;
   let recoveryRetries = 0;
   const seenToolSigs = new Set();
   let consecutiveDupBatches = 0;
@@ -295,6 +299,9 @@ export async function runReviewSubagent({
     for (let step = 1; step <= REVIEWER_MAX_STEPS; step += 1) {
       stepsUsed = step;
       const isLastStep = step === REVIEWER_MAX_STEPS || forceVerdictNext;
+      if (isLastStep) {
+        forcedVerdict = true;
+      }
       const payload = {
         model,
         messages: isLastStep
@@ -452,11 +459,15 @@ export async function runReviewSubagent({
         continue;
       }
 
-      finalReport = sanitized.content.trim() || "VERDICT: CLEAN\nNo issues identified.";
+      const trimmedContent = sanitized.content.trim();
+      finalReport = trimmedContent
+        ? trimmedContent
+        : "VERDICT: INCOMPLETE\nReviewer stopped without emitting a final verdict (empty response or max_tokens reached).";
       break;
     }
 
     const { verdict, issuesCount } = parseReviewerVerdict(finalReport);
+    const statusVal = verdict === "incomplete" ? "incomplete" : "completed";
     const durationMs = Date.now() - startMs;
 
     logEvent("reviewer_end", {
@@ -465,10 +476,11 @@ export async function runReviewSubagent({
       reviewer_num: reviewerNum,
       label,
       effort: normalizedEffort,
-      status: "completed",
+      status: statusVal,
       verdict,
       issues_count: issuesCount,
       steps_used: stepsUsed,
+      forced_verdict: forcedVerdict,
       duration_ms: durationMs,
       cost: totalCost,
     });
@@ -478,10 +490,11 @@ export async function runReviewSubagent({
       num: reviewerNum,
       label,
       effort: normalizedEffort,
-      status: "completed",
+      status: statusVal,
       verdict,
       issuesCount,
       stepsUsed,
+      forcedVerdict,
       durationMs,
       cost: totalCost,
       files: Array.isArray(files) ? files.slice(0, 12) : [],

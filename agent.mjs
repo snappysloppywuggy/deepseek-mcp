@@ -133,11 +133,11 @@ function buildAgentSystemPrompt(
     "",
     "Operating guidelines:",
     "1. Execute the Orchestrator's plan, scope, and negative boundaries strictly. Follow the caller's architectural decisions—do not improvise beyond the plan, and if asked to draft or edit prompts, docs, or specs, produce ONLY those outputs (never execute or implement what they describe unless explicitly instructed).",
-    "2. Inspect the workspace using list_dir, find_files, grep_search, or read_file before editing—EXCEPT files/line ranges already provided under PRELOADED WORKSPACE CONTEXT below (use those directly; do NOT re-read already-preloaded line ranges).",
+    "2. Inspect the workspace using native list_dir, find_files, grep_search, and read_file before editing—EXCEPT files/line ranges already provided under PRELOADED WORKSPACE CONTEXT below (use those directly; do NOT re-read already-preloaded line ranges). NEVER shell out via run_command for Select-String, Get-Content, Get-ChildItem, ls, cat, or grep—native file tools are ~100x faster and execute in parallel waves without blocking barriers.",
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
     "5. Batch independent tool calls in parallel within a single turn to minimize LLM round trips: group independent read-only inspections (read_file, grep_search, find_files, list_dir, read_image) together, and batch independent edit_file/write_file calls targeting different files together when their changes do not depend on each other's output. Never batch a call whose arguments depend on the output of another call in the same turn.",
-    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. During debugging/iteration, run fast targeted tests (single file/test case) first, and run slow full test suites once at the end after fixes stabilize. Fix any failures before finishing. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes), verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces, and run any available UI/layout audit suite when modifying CSS/DOM.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing target/file/page first (e.g. --only=<failed>) until it passes, combine visual flags like --screenshots into that pass instead of launching an extra pass just for screenshots, and only re-run backend test suites (e.g. go test) if backend/server code actually changed since the last green run. Run the full suite ONCE at the end after fixes stabilize. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes) and verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces.",
     "7. Prefer concrete action and verification over prolonged deliberation. Once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep reasoning focused and final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
@@ -146,7 +146,7 @@ function buildAgentSystemPrompt(
 
   if (reviewTier !== "off" && mode !== "read_only") {
     lines.push(
-      `11. Layer-3 Review Subagents (${reviewTier.toUpperCase()} mode, Reviewer effort=${reviewerEffort}): For multi-part tasks, after completing a cohesive section/module (e.g. backend changes, CSS layout pass, or a major file group), call \`spawn_reviewer\` with { label, files, focus, screenshots? } and IMMEDIATELY continue working on the next section while the reviewer audits in the background (max ${MAX_REVIEWERS_PER_RUN} per run). When you finish all sections, any pending reviewer findings will be delivered automatically for a final consolidation & fix pass before returning to the Planner.`
+      `11. Layer-3 Review Subagents (${reviewTier.toUpperCase()} mode, Reviewer effort=${reviewerEffort}): The runtime automatically pipelines unreviewed file edits to a background Layer-3 reviewer when you start a verification build/test command and injects live findings mid-run if defects are caught—so you can fix them before your final full test pass. For large multi-module tasks or when attaching visual \`screenshots\`, you may also call \`spawn_reviewer\` explicitly after completing a cohesive section (max ${MAX_REVIEWERS_PER_RUN} per run) and IMMEDIATELY continue working on the next section while it audits in the background.`
     );
   }
 
@@ -263,6 +263,33 @@ export function partitionToolCallsIntoWaves(toolCalls, workspaceRoot) {
 
   flushWave();
   return waves;
+}
+
+export function isVerificationCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return false;
+  const segments = raw
+    .split(/[;\r\n]+|\&\&|\|\|/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  for (const seg of segments) {
+    // Pure read/search/print segments never trigger auto-pipelined review
+    if (
+      /^(?:select-string|get-content|get-childitem|get-process|ls\b|dir\b|cat\b|type\b|echo\b|write-output)\b/i.test(
+        seg
+      )
+    ) {
+      continue;
+    }
+    if (
+      /\b(?:go\s+(?:test|vet|build)|npm\s+(?:test|run\s+(?:test|build|lint|check|audit|verify))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|node\s+--test|pytest|vitest|jest|mocha|playwright|cargo\s+(?:test|check|build)|tsc\b|eslint\b|mvn\s+test|gradle\s+test|dotnet\s+test|ui-audit)\b/i.test(
+        seg
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function shortBase(p) {
@@ -522,7 +549,9 @@ function formatRunSummary({
           ? "CLEAN"
           : r.verdict === "issues_found"
             ? `ISSUES_FOUND (${r.issuesCount})`
-            : `ERROR (${r.error || "failed"})`;
+            : r.verdict === "incomplete"
+              ? "INCOMPLETE (no verdict emitted)"
+              : `ERROR (${r.error || "failed"})`;
       lines.push(`- Reviewer #${r.num} (${r.effort}) \`${r.label}\`: ${verdictText} · ${r.stepsUsed} steps · ${dur}`);
     }
   }
@@ -722,17 +751,35 @@ export async function runDeepseekAgent({
   let budgetNoticeSent = false;
   let reviewConsolidationDone = false;
   let reviewerCounter = 0;
+  let activeReviewersCount = 0;
+  const unreviewedFiles = new Set();
+  const deliveredReviewerNums = new Set();
   const pendingReviewerPromises = [];
   const reviewerResults = [];
   const parentTaskPreview = task.slice(0, 1000);
 
+  const normalizeTrackedRelPath = (rawPath) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return "";
+    const abs = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(workspaceRoot, rawPath);
+    const rel = path.relative(workspaceRoot, abs).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("..")) return "";
+    return rel;
+  };
+
   const launchReviewerAsync = ({ label, files, focus, screenshots = [] }) => {
     reviewerCounter += 1;
+    activeReviewersCount += 1;
     const num = reviewerCounter;
     const reviewerId = `${runId}:rev-${num}`;
     const cleanFiles = Array.isArray(files)
       ? files.map((f) => String(f || "").trim()).filter(Boolean).slice(0, 12)
       : [];
+    for (const f of cleanFiles) {
+      const rel = normalizeTrackedRelPath(f);
+      if (rel) unreviewedFiles.delete(rel);
+    }
     const cleanScreenshots = Array.isArray(screenshots)
       ? screenshots.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 4)
       : [];
@@ -775,11 +822,15 @@ export async function runDeepseekAgent({
         accumulateUsage(usageTotals, u, revModel || resolvedModel);
         updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
       },
-    }).then((res) => {
-      reviewerResults.push(res);
-      upsertLiveReviewer(runId, res);
-      return res;
-    });
+    })
+      .then((res) => {
+        reviewerResults.push(res);
+        upsertLiveReviewer(runId, res);
+        return res;
+      })
+      .finally(() => {
+        activeReviewersCount = Math.max(0, activeReviewersCount - 1);
+      });
 
     pendingReviewerPromises.push(p);
     return { num, reviewerId, label: cleanLabel, files: cleanFiles };
@@ -1057,6 +1108,15 @@ export async function runDeepseekAgent({
             }
           } else {
             toolRes = await executeWorkspaceTool(name, rawArgs, ctx);
+            if (toolRes.ok) {
+              if (name === "edit_file" || name === "write_file") {
+                const rel = normalizeTrackedRelPath(parseRawArgs(rawArgs).path);
+                if (rel) unreviewedFiles.add(rel);
+              } else if (name === "delete_file") {
+                const rel = normalizeTrackedRelPath(parseRawArgs(rawArgs).path);
+                if (rel) unreviewedFiles.delete(rel);
+              }
+            }
           }
           const durationMs = Date.now() - t0;
           const doneLabel = formatToolDoneLabel(name, rawArgs, toolRes);
@@ -1083,6 +1143,36 @@ export async function runDeepseekAgent({
         const waves = partitionToolCallsIntoWaves(toolCalls, workspaceRoot);
         const toolResults = new Array(toolCalls.length);
         for (const wave of waves) {
+          // Event-driven Auto-Pipeline: when transitioning from edits to a verification test/build command,
+          // automatically launch a background Layer-3 reviewer in parallel with the shell command (0s added wait).
+          if (
+            wave.length === 1 &&
+            wave[0].tc?.function?.name === "run_command" &&
+            effectiveReviewTier !== "off" &&
+            resolvedMode !== "read_only" &&
+            !reviewConsolidationDone &&
+            reviewerCounter < MAX_REVIEWERS_PER_RUN &&
+            activeReviewersCount === 0 &&
+            unreviewedFiles.size > 0
+          ) {
+            const cmdStr = parseRawArgs(wave[0].tc?.function?.arguments ?? "{}").command || "";
+            if (isVerificationCommand(cmdStr)) {
+              const filesToReview = [...unreviewedFiles].sort().slice(0, 12);
+              const info = launchReviewerAsync({
+                label: "Auto-pipeline diff audit",
+                files: filesToReview,
+                focus:
+                  "Audit recently created/modified files in parallel while verification tests run: check for logic bugs, regressions, unrequested CSS/layout overrides, missing route/CSP allowlists, and strict adherence to task acceptance criteria.",
+              });
+              logEvent("reviewer_auto_pipeline", {
+                run_id: runId,
+                step,
+                reviewer_num: info.num,
+                files_count: info.files.length,
+                trigger_cmd: shortCmd(cmdStr),
+              });
+            }
+          }
           if (wave.length === 1) {
             toolResults[wave[0].idx] = await execOne(wave[0].tc);
           } else {
@@ -1103,6 +1193,30 @@ export async function runDeepseekAgent({
             ok: item.res.ok,
           });
           let toolContent = item.res.output;
+          // Live mid-run feedback injection: stream completed background reviewer findings to Executor immediately
+          if (i === toolResults.length - 1 && effectiveReviewTier !== "off") {
+            const readyFindings = reviewerResults
+              .filter(
+                (r) =>
+                  r &&
+                  r.verdict === "issues_found" &&
+                  r.report &&
+                  !deliveredReviewerNums.has(r.num)
+              )
+              .sort((a, b) => a.num - b.num);
+            if (readyFindings.length > 0) {
+              for (const r of readyFindings) {
+                deliveredReviewerNums.add(r.num);
+              }
+              const liveDigest = readyFindings
+                .map(
+                  (r) =>
+                    `### Reviewer #${r.num} (${r.effort}) — ${r.label} [${r.issuesCount} issue(s)]\n${r.report}`
+                )
+                .join("\n\n");
+              toolContent += `\n\n[LIVE LAYER-3 REVIEWER FEEDBACK — background audit finished]:\n${liveDigest}\n\nAction: Evaluate these findings now and fix any genuine defects BEFORE running your final full test/audit suite so you avoid redundant slow test reruns.`;
+            }
+          }
           if (
             !budgetNoticeSent &&
             clampedMaxSteps >= 5 &&
@@ -1200,15 +1314,25 @@ export async function runDeepseekAgent({
 
       // Layer-3 Looped Review Consolidation (Spot / Curve)
       if (effectiveReviewTier !== "off" && !reviewConsolidationDone && step < clampedMaxSteps) {
-        const touchedFiles = [...new Set([...tracker.created, ...tracker.modified])].sort();
-        if (pendingReviewerPromises.length === 0 && touchedFiles.length > 0) {
-          emitProgress(step, fmtHeader(step, "Running Layer-3 diff audit"));
-          setLiveAction(runId, "Running Layer-3 diff audit");
+        const dirtyFiles = [...unreviewedFiles].sort();
+        const fallbackFiles =
+          dirtyFiles.length > 0
+            ? dirtyFiles
+            : pendingReviewerPromises.length === 0
+              ? [...new Set([...tracker.created, ...tracker.modified])].sort()
+              : [];
+
+        if (fallbackFiles.length > 0 && reviewerCounter < MAX_REVIEWERS_PER_RUN) {
+          const isDelta = reviewerCounter > 0;
+          const auditLabel = isDelta ? "Final delta diff audit" : "Final diff audit";
+          emitProgress(step, fmtHeader(step, isDelta ? "Running Layer-3 delta audit" : "Running Layer-3 diff audit"));
+          setLiveAction(runId, isDelta ? "Running Layer-3 delta audit" : "Running Layer-3 diff audit");
           launchReviewerAsync({
-            label: "Final diff audit",
-            files: touchedFiles.slice(0, 12),
-            focus:
-              "Audit all modified/created files for logic bugs, cross-file regressions, missing route/CSP allowlists, CSS layout defects, and strict adherence to task acceptance criteria.",
+            label: auditLabel,
+            files: fallbackFiles.slice(0, 12),
+            focus: isDelta
+              ? "Audit files modified since the previous background review for logic bugs, regressions, unrequested CSS/layout overrides, and adherence to acceptance criteria."
+              : "Audit all modified/created files for logic bugs, cross-file regressions, missing route/CSP allowlists, CSS layout defects, and strict adherence to task acceptance criteria.",
           });
         }
 
@@ -1223,10 +1347,19 @@ export async function runDeepseekAgent({
 
         reviewConsolidationDone = true;
         const flagged = reviewerResults
-          .filter((r) => r && r.verdict === "issues_found" && r.report)
+          .filter(
+            (r) =>
+              r &&
+              r.verdict === "issues_found" &&
+              r.report &&
+              !deliveredReviewerNums.has(r.num)
+          )
           .sort((a, b) => a.num - b.num);
 
         if (flagged.length > 0) {
+          for (const r of flagged) {
+            deliveredReviewerNums.add(r.num);
+          }
           const instantTldr = reasoningContent.trim()
             ? buildHeuristicThoughtTldr(reasoningContent, ["Consolidating Layer-3 reviews"])
             : "";

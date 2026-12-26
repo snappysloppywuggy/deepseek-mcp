@@ -1,18 +1,18 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.4)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.5)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.9.4`)
+## Key Features (`v2.9.5`)
 
-- **3-Layer Looped Review (`Spot` & `Curve`) + Effort-Aware Anti-Loop Rules**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), effort-calibrated discipline (`low`/`medium`/`high`/`xhigh`/`max`), runtime duplicate-query & repetition-loop hardening, and an automatic final consolidation & fix pass before returning to the Planner:
+- **3-Layer Auto-Pipelined Review (`Spot` & `Curve`) + Effort-Aware Anti-Loop Rules**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), effort-calibrated discipline (`low`/`medium`/`high`/`xhigh`/`max`), runtime duplicate-query & repetition-loop hardening, **event-driven auto-pipelining** (automatically launches a background reviewer in parallel when Executor transitions from edits into verification test/build commands + streams completed findings live mid-run), dirty-file delta tracking (zero double-audit), honest `incomplete` verdict handling, and automatic final consolidation before returning to the Planner:
   - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (default **`max`** with strict single-pass anti-loop guardrails).
   - **`curve`**: Layer-2 Executor (`low`) + async Layer-3 Review Subagents (default **`max`**) for fast, lower-cost execution on well-pinpointed tasks.
   - **`reviewer_instructions` & `system_prompt`**: Layer concise task-specific rules on top of default Executor and Reviewer guidelines.
 - **Autonomous Coding Agent (`Deepseek_MCP`)**: Workspace-bounded tool loop (`list_dir`, `find_files`, `grep_search`, `read_file`, `read_image`, `edit_file`, `write_file`, `delete_file`, `run_command`, plus async `spawn_reviewer`) with `full`, `edit`, and `read_only` modes and dependency-safe parallel wave batching (parallel read-only + disjoint-file edits, automatic barriers for same-file ops, `spawn_reviewer`, and `run_command`).
 - **Interactive MCP App Live UI (`ui://deepseek/live.html` & `ui://deepseek/monitor.html`)**:
-  - Collapsed-by-default inline card per tool call (`DeepSeek MCP Agent worked for Xs >`) — strictly sandboxed per run.
+  - Collapsed-by-default inline card per tool call (`DeepSeek MCP Agent worked for Xs >`) — strictly sandboxed per run, with in-memory HTML caching and compact completed inline snapshots (~10× smaller `structuredContent`) for faster card mount/expand.
   - Real-time progress notifications (`Thinking Xs`, `Preparing tools Xs`, `Writing response Xs`) + live chronological feed.
   - Human-readable **Thought TL;DR** isolated from the model's raw reasoning history.
   - Clickable `#Lstart-Lend` file pills & `+N -M` diff pills opening directly in Antigravity's side pane (`com.google.antigravity/toggle-aux-pane`).

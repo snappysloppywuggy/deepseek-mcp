@@ -461,6 +461,7 @@ export function getLiveRunSnapshot({
     if (surface) out.surface = surface;
     return out;
   }
+  const compactCompletedInline = surface === "inline" && run.status !== "running";
   const out = {
     unchanged: false,
     run: {
@@ -484,27 +485,43 @@ export function getLiveRunSnapshot({
       startedAt: run.startedAt,
       endedAt: run.endedAt,
       durationMs: run.status === "running" ? Date.now() - run.startedAt : run.durationMs,
-      liveReasoning: run.liveReasoning ? redactCommandSecrets(run.liveReasoning) : "",
-      liveContent: run.liveContent ? redactCommandSecrets(run.liveContent) : "",
+      liveReasoning:
+        compactCompletedInline || !run.liveReasoning
+          ? ""
+          : redactCommandSecrets(run.liveReasoning),
+      liveContent:
+        compactCompletedInline || !run.liveContent
+          ? ""
+          : redactCommandSecrets(run.liveContent),
       steps: run.steps.map((s) => ({
         step: s.step,
         status: s.status,
-        thinking: s.status === "running" && s.thinking ? redactCommandSecrets(s.thinking) : s.thinking,
+        thinking: compactCompletedInline
+          ? s.thinkingSummary
+            ? ""
+            : capHead(redactCommandSecrets(s.thinking || ""), 1200)
+          : s.status === "running" && s.thinking
+            ? redactCommandSecrets(s.thinking)
+            : s.thinking,
         thinkingSummary: s.thinkingSummary || "",
         thinkingChars: s.thinkingChars,
         thinkingDurationMs: s.thinkingDurationMs || 0,
-        content: s.status === "running" && s.content ? redactCommandSecrets(s.content) : s.content,
+        content: compactCompletedInline
+          ? ""
+          : s.status === "running" && s.content
+            ? redactCommandSecrets(s.content)
+            : s.content,
         toolCalls: s.toolCalls.map((t) => ({ ...t })),
         startedAt: s.startedAt,
         endedAt: s.endedAt,
       })),
-      finalText: run.finalText,
+      finalText: compactCompletedInline ? "" : run.finalText,
       files: {
         created: [...run.files.created],
         modified: [...run.files.modified],
         deleted: [...run.files.deleted],
       },
-      gitDiffStat: run.gitDiffStat,
+      gitDiffStat: compactCompletedInline ? "" : run.gitDiffStat,
       error: run.error,
       usage: { ...run.usage },
     },

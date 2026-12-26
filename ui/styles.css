@@ -48,6 +48,7 @@ body {
 
 .shell:not(.monitor) {
   padding-top: 10px;
+  min-height: 28px;
 }
 
 .header {
@@ -303,6 +304,10 @@ body {
 
 .ag-verb.ag-err {
   color: var(--err);
+}
+
+.ag-warn {
+  color: var(--warn);
 }
 
 .ag-file-pill {
