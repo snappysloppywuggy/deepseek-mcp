@@ -168,6 +168,9 @@ test("agent.mjs isVerificationCommand detects test/build/audit runners and ignor
   assert.equal(isVerificationCommand("$env:GOFLAGS='-buildvcs=false'; go test -count=1 ./..."), true);
   assert.equal(isVerificationCommand('Write-Output "=== TEST ==="; go test -count=1 ./...'), true);
   assert.equal(isVerificationCommand("node scripts/ui-audit.mjs --only=staff --json"), true);
+  assert.equal(isVerificationCommand("bun test"), true);
+  assert.equal(isVerificationCommand("flutter test"), true);
+  assert.equal(isVerificationCommand("cargo test --workspace"), true);
   assert.equal(isVerificationCommand("node --test pagination.test.cjs"), true);
   assert.equal(isVerificationCommand("& 'C:\\Users\\alice\\.tools\\node\\node.exe' --test dryrun/*.test.mjs"), true);
   assert.equal(isVerificationCommand("npm test"), true);
@@ -437,6 +440,7 @@ test("agent.mjs v2.10.1 dynamic reviewer budget, UI file detector, and recent au
 
   assert.equal(hasUiFiles(["web/calendar.css"]), true);
   assert.equal(hasUiFiles(["website/app/web/staff.js"]), true);
+  assert.equal(hasUiFiles(["scenes/player.tscn"]), true);
   assert.equal(hasUiFiles(["cmd/server/main.go", "internal/auth.go"]), false);
 
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "fw-mcp-shot-"));
@@ -459,7 +463,7 @@ test("agent.mjs v2.10.1 dynamic reviewer budget, UI file detector, and recent au
   }
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.1 + cached UI", async () => {
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.2 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -493,7 +497,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.10.1");
+  assert.equal(msgs[0].result.serverInfo.version, "2.10.2");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);

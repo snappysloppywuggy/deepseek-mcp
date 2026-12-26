@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.9" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.10.2" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -146,8 +146,11 @@ function formatSeconds(ms) {
 
 function formatTokens(n) {
   if (typeof n !== "number" || !Number.isFinite(n)) return "0";
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
-  return String(n);
+  const abs = Math.abs(n);
+  if (abs >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;
+  if (abs >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (abs >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(Math.round(n));
 }
 
 function computeDisplayCost(run) {

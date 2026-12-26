@@ -73,13 +73,33 @@ const REVIEWER_AWAIT_TIMEOUT_MS = 90000;
 const REVIEWER_DEEP_AWAIT_TIMEOUT_MS = 150000;
 const REVIEWER_MAX_STEPS_AWAIT_TIMEOUT_MS = 30000;
 const AUDIT_SCREENSHOT_DIRS = new Set([
+  "screenshots",
+  "test-results",
+  "playwright-report",
+  "visual-diffs",
+  ".tmp-screenshots",
   ".tmp-ui-audit",
   "tmp-ui-audit",
   ".ui-audit",
   "ui-audit-screenshots",
 ]);
 const SCREENSHOT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
-const UI_FILE_EXTS = new Set([".css", ".scss", ".less", ".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte"]);
+const UI_FILE_EXTS = new Set([
+  ".css",
+  ".scss",
+  ".less",
+  ".html",
+  ".htm",
+  ".jsx",
+  ".tsx",
+  ".vue",
+  ".svelte",
+  ".qml",
+  ".xaml",
+  ".storyboard",
+  ".tscn",
+  ".ui",
+]);
 const SKIP_SCAN_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "vendor", "target"]);
 const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
@@ -94,7 +114,10 @@ export function hasUiFiles(files = []) {
     if (!norm) continue;
     const ext = path.posix.extname(norm);
     if (UI_FILE_EXTS.has(ext)) return true;
-    if ((ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".ts") && /(?:^|\/)(?:web|ui|public|static|frontend|client|views|components|pages)\//.test(norm)) {
+    if (
+      (ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".ts" || ext === ".dart" || ext === ".swift" || ext === ".kt" || ext === ".gd" || ext === ".cs") &&
+      /(?:^|\/)(?:web|ui|public|static|frontend|client|views|components|pages|screens|scenes|widgets)\//.test(norm)
+    ) {
       return true;
     }
   }
@@ -232,11 +255,11 @@ function buildAgentSystemPrompt(
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
     "5. Batch independent tool calls in parallel within a single turn to minimize LLM round trips: group independent read-only inspections (read_file, grep_search, find_files, list_dir, read_image) together, and batch independent edit_file/write_file calls targeting different files together when their changes do not depend on each other's output. Never batch a call whose arguments depend on the output of another call in the same turn.",
-    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing target/file/page first (e.g. --only=<failed>) until it passes, combine visual flags like --screenshots into that pass instead of launching an extra pass just for screenshots, combine multiple DOM/layout probes into ONE temporary script instead of creating sequential .tmp-probe1..N scripts (and clean them up together), and NEVER re-run backend test suites (e.g. go test, go vet, pytest, cargo test) if NO backend source files changed since the last passing run. Run the full suite ONCE at the end after fixes stabilize. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes) and verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing test/target first until it passes, combine related flags or multiple temporary verification probes into ONE script instead of creating sequential temp probe scripts across turns (and clean up temporary scripts together), and NEVER re-run unaffected test suites (e.g. backend/core tests when only unrelated assets or other modules changed since the last passing run). Run the full verification suite ONCE at the end after fixes stabilize. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits or leftover debug files) and verify cross-file callers, imports, build manifests, and registration/config entries whenever adding new files or changing interfaces.",
     "7. Prefer concrete action and verification over prolonged deliberation. Once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep reasoning focused and final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
-    "10. Anti-drift guardrails: follow UI tokens/classes/layout from the plan literally (never invent unrequested gradients, shadows, borders, or decorative cards); copy user-facing microcopy verbatim; never weaken auth/validation/security checks, alter financial/tax formulas, run destructive DB/infra commands, rename public API contracts, or add new dependencies unless explicitly specified in the plan.",
+    "10. Anti-drift guardrails: follow design specs, tokens, and architecture from the plan literally (never invent unrequested features or visual/decorative bloat); copy user-facing microcopy verbatim; never weaken auth/validation/security checks, alter financial/math/physics formulas, run destructive DB/infra commands, rename public API contracts, or add new dependencies unless explicitly specified in the plan.",
   ];
 
   if (reviewTier !== "off" && mode !== "read_only") {
@@ -377,7 +400,7 @@ export function isVerificationCommand(command) {
       continue;
     }
     if (
-      /\b(?:go\s+(?:test|vet|build)|npm\s+(?:test|run\s+(?:test|build|lint|check|audit|verify))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|node(?:\.exe)?['"]?\s+--test|pytest|vitest|jest|mocha|playwright|cargo\s+(?:test|check|build)|tsc\b|eslint\b|mvn\s+test|gradle\s+test|dotnet\s+test|ui-audit)\b/i.test(
+      /\b(?:go\s+(?:test|vet|build)|npm\s+(?:test|run\s+(?:test|build|lint|check|audit|verify))|pnpm\s+(?:test|build|lint)|yarn\s+(?:test|build|lint)|bun\s+(?:test|run\s+(?:test|build))|deno\s+(?:test|check|lint)|node(?:\.exe)?['"]?\s+--test|pytest|vitest|jest|mocha|playwright|cargo\s+(?:test|check|build)|flutter\s+(?:test|analyze|build)|swift\s+(?:test|build)|zig\s+(?:build|test)|ctest\b|cmake\s+--build|make\s+(?:test|check)|rspec\b|phpunit\b|tsc\b|eslint\b|mvn\s+test|gradle\s+(?:test|check)|dotnet\s+(?:test|build)|[\w-]+-audit\.(?:mjs|js|py|sh))\b/i.test(
         seg
       )
     ) {
@@ -1416,7 +1439,7 @@ export async function runDeepseekAgent({
                 files: filesToReview,
                 screenshots: autoScreens,
                 focus:
-                  "Audit recently created/modified files in parallel while verification tests run: check for logic bugs, regressions, unrequested CSS/layout overrides, visual defects in any attached screenshots, missing route/CSP allowlists, and strict adherence to task acceptance criteria.",
+                  "Audit recently created/modified files in parallel while verification runs: check for logic/edge-case bugs, cross-file regressions, broken callers/imports/config registrations, visual defects in any attached screenshots, and strict adherence to task acceptance criteria.",
               });
               logEvent("reviewer_auto_pipeline", {
                 run_id: runId,
@@ -1812,8 +1835,8 @@ export async function runDeepseekAgent({
             files: fallbackFiles.slice(0, 12),
             screenshots: finalScreens,
             focus: isDelta
-              ? "Audit files modified since the previous background review for logic bugs, regressions, unrequested CSS/layout overrides, visual defects in any attached screenshots, and adherence to acceptance criteria."
-              : "Audit all modified/created files for logic bugs, cross-file regressions, missing route/CSP allowlists, CSS layout/visual defects in any attached screenshots, and strict adherence to task acceptance criteria.",
+              ? "Audit files modified since the previous background review for logic/edge-case bugs, cross-file regressions, visual defects in any attached screenshots, and adherence to acceptance criteria."
+              : "Audit all modified/created files for logic/edge-case bugs, cross-file regressions, broken callers/imports/config registrations, visual defects in any attached screenshots, and strict adherence to task acceptance criteria.",
           });
         }
 

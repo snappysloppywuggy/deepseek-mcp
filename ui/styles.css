@@ -285,7 +285,7 @@ body {
   word-break: break-word;
   max-height: 220px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
 }
 
 .ag-verb {
@@ -447,7 +447,7 @@ body {
   word-break: break-word;
   max-height: 180px;
   overflow-y: auto;
-  overscroll-behavior: contain;
+  overscroll-behavior: auto;
 }
 
 .ag-empty {
