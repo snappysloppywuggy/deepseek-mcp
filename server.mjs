@@ -451,7 +451,9 @@ function pruneDiffDir() {
 
 function handlePrepareDiffFile(args) {
   fs.mkdirSync(DIFF_DIR, { recursive: true });
-  const rawRel = typeof args?.rel === "string" && args.rel.trim() ? args.rel.trim() : args?.file || "edit";
+  const rawRel = (
+    typeof args?.rel === "string" && args.rel.trim() ? args.rel.trim() : String(args?.file || "edit")
+  ).replace(/[\r\n]+/g, " ");
   const rawBase = path.basename(String(args?.file || rawRel || "edit"));
   const safeBase = rawBase.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 50) || "edit";
   const stepNum = Number.isInteger(args?.step) ? args.step : 0;
@@ -908,7 +910,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.9.2",
+            version: "2.9.3",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,

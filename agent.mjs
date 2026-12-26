@@ -53,7 +53,7 @@ const SPAWN_REVIEWER_TOOL_DEF = {
   function: {
     name: "spawn_reviewer",
     description:
-      "Launch a Layer-3 independent READ-ONLY Review Subagent (reasoning_effort=high, fresh context, auto-preloaded git diff + optional screenshots) asynchronously in the background after completing a logical section/module. Continue working on the next part immediately; findings are automatically delivered for consolidation before your final wrap-up (max 3 per run).",
+      "Launch a Layer-3 independent READ-ONLY Review Subagent (configured reviewer_effort, fresh context, auto-preloaded git diff + optional screenshots) asynchronously in the background after completing a logical section/module. Continue working on the next part immediately; findings are automatically delivered for consolidation before your final wrap-up (max 3 per run).",
     parameters: {
       type: "object",
       properties: {

@@ -45,6 +45,7 @@ const MAX_CMD_TIMEOUT_MS = 180000;
 
 const DESTRUCTIVE_CMD_PATTERNS = [
   /\brm\s+(-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r)\s+(\/|~|\*|[a-zA-Z]:\\)/i,
+  /\b(?:remove-item|ri|del|rmdir|rd)\b(?=[^\n;]*(?:-recurse\b|\/s\b))[^\n;]*(?:\s+["']?(?:\/|~|[a-zA-Z]:\\?|\$env:userprofile|\$home)["']?(?:\s|$|;))/i,
   /\bformat\s+[a-zA-Z]:/i,
   /\bshutdown\b/i,
   /\breg\s+delete\b/i,
@@ -67,9 +68,29 @@ export function isInsideRoot(workspaceRoot, candidatePath) {
   return !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-function isBlockedSecretPath(candidatePath) {
-  const norm = candidatePath.replace(/\\/g, "/").toLowerCase();
-  return norm.endsWith("/.gemini/config/mcp_config.json");
+export function isBlockedSecretPath(candidatePath) {
+  const norm = String(candidatePath || "").replace(/\\/g, "/").toLowerCase();
+  return norm.includes("/.gemini/config/") || norm.endsWith("/.gemini/config");
+}
+
+function isSafeWalkEntry(workspaceRoot, fullPath, dirent) {
+  if (isBlockedSecretPath(fullPath)) {
+    return false;
+  }
+  if (!isInsideRoot(workspaceRoot, fullPath)) {
+    return false;
+  }
+  if (dirent && typeof dirent.isSymbolicLink === "function" && dirent.isSymbolicLink()) {
+    try {
+      const real = fs.realpathSync(fullPath);
+      if (!isInsideRoot(workspaceRoot, real) || isBlockedSecretPath(real)) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function canonicalizeWorkspaceRoot(workspaceDir) {
@@ -743,6 +764,9 @@ function toolListDir(args, ctx) {
         continue;
       }
       const full = path.join(dir, item.name);
+      if (!isSafeWalkEntry(ctx.workspaceRoot, full, item)) {
+        continue;
+      }
       const indent = "  ".repeat(depth);
       if (item.isDirectory()) {
         entries.push(`${indent}${item.name}/`);
@@ -802,14 +826,14 @@ function toolFindFiles(args, ctx) {
         truncated = true;
         return;
       }
-      if (item.isDirectory()) {
-        if (!IGNORED_DIRS.has(item.name)) {
-          walk(path.join(dir, item.name));
-        }
+      const full = path.join(dir, item.name);
+      if (!isSafeWalkEntry(ctx.workspaceRoot, full, item)) {
         continue;
       }
-      const full = path.join(dir, item.name);
-      if (!isInsideRoot(ctx.workspaceRoot, full)) {
+      if (item.isDirectory()) {
+        if (!IGNORED_DIRS.has(item.name)) {
+          walk(full);
+        }
         continue;
       }
       const rel = toRelPosix(ctx.workspaceRoot, full);
@@ -935,6 +959,9 @@ function toolGrepSearch(args, ctx) {
         return;
       }
       const full = path.join(dir, item.name);
+      if (!isSafeWalkEntry(ctx.workspaceRoot, full, item)) {
+        continue;
+      }
       if (item.isDirectory()) {
         if (!IGNORED_DIRS.has(item.name)) {
           walk(full);
@@ -1473,8 +1500,12 @@ async function toolRunCommand(args, ctx) {
     let timedOut = false;
     let settled = false;
 
+    const childEnv = { ...process.env };
+    delete childEnv.FIREWORKS_API_KEY;
+
     const child = spawn(shellExe, shellArgs, {
       cwd: cwdPath,
+      env: childEnv,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });

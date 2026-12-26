@@ -118,7 +118,7 @@ class FireworksHttpError extends Error {
   }
 }
 
-async function parseSseCompletion(response, fallbackModel, onHeartbeat, onDelta) {
+async function parseSseCompletion(response, fallbackModel, onHeartbeat, onDelta, onChunk = null) {
   if (!response.body || typeof response.body.getReader !== "function") {
     const rawText = await response.text();
     let data;
@@ -284,6 +284,9 @@ async function parseSseCompletion(response, fallbackModel, onHeartbeat, onDelta)
     if (done) {
       break;
     }
+    if (typeof onChunk === "function") {
+      onChunk();
+    }
     buffer += decoder.decode(value, { stream: true });
     let nlIdx;
     while ((nlIdx = buffer.indexOf("\n")) !== -1) {
@@ -353,18 +356,46 @@ export async function callFireworksChatStream({
       reqBody.prompt_cache_key = cacheKey;
     }
 
+    const idleTimeoutMs = Math.max(15000, Math.min(timeoutMs, 120000));
+    const hardCeilingMs = Math.max(timeoutMs * 2, 360000);
+
     let lastError;
     for (let attempt = 0; attempt <= RETRY_DELAYS_MS.length; attempt += 1) {
+      const controller = new AbortController();
+      let idleTimer = null;
+      let hardTimer = null;
+      const clearTimers = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+        if (hardTimer) {
+          clearTimeout(hardTimer);
+          hardTimer = null;
+        }
+      };
+      const armIdleTimer = (ms) => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          controller.abort(new Error(`Fireworks stream idle timeout after ${ms}ms`));
+        }, ms);
+      };
+      hardTimer = setTimeout(() => {
+        controller.abort(new Error(`Fireworks request exceeded hard ceiling of ${hardCeilingMs}ms`));
+      }, hardCeilingMs);
+      armIdleTimer(timeoutMs);
+
       try {
         const response = await fetchImpl(url, {
           method: "POST",
           headers,
           body: JSON.stringify(reqBody),
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: controller.signal,
         });
 
         if (!response.ok) {
           const rawBody = await response.text();
+          clearTimers();
           if (RETRYABLE_STATUSES.has(response.status) && attempt < RETRY_DELAYS_MS.length) {
             httpRetries += 1;
             console.error(
@@ -379,6 +410,7 @@ export async function callFireworksChatStream({
         const contentType = (response.headers?.get?.("content-type") || "").toLowerCase();
         if (contentType.includes("application/json") && !contentType.includes("event-stream")) {
           const rawText = await response.text();
+          clearTimers();
           let data;
           try {
             data = JSON.parse(rawText);
@@ -402,9 +434,18 @@ export async function callFireworksChatStream({
           };
         }
 
-        const parsed = await parseSseCompletion(response, targetModel, onHeartbeat, onDelta);
+        armIdleTimer(idleTimeoutMs);
+        const parsed = await parseSseCompletion(
+          response,
+          targetModel,
+          onHeartbeat,
+          onDelta,
+          () => armIdleTimer(idleTimeoutMs)
+        );
+        clearTimers();
         return { ...parsed, latencyMs: Date.now() - startMs, httpRetries };
       } catch (err) {
+        clearTimers();
         lastError = err;
         if (!(err instanceof FireworksHttpError) && attempt < RETRY_DELAYS_MS.length) {
           httpRetries += 1;

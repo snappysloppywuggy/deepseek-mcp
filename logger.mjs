@@ -371,6 +371,8 @@ export function inspectLogs({
   const llmSteps = [];
   const toolExecs = [];
   const recoveries = [];
+  const reviewerEnds = [];
+  const reviewerRecoveries = [];
 
   for (const ev of events) {
     switch (ev.type) {
@@ -385,6 +387,12 @@ export function inspectLogs({
         break;
       case "recovery":
         recoveries.push(ev);
+        break;
+      case "reviewer_end":
+        reviewerEnds.push(ev);
+        break;
+      case "reviewer_recovery":
+        reviewerRecoveries.push(ev);
         break;
       default:
         break;
@@ -418,6 +426,8 @@ export function inspectLogs({
   let dsmlLeaks = 0;
   let loopDetections = 0;
 
+  const completedRunIds = new Set(runEnds.map((r) => r.run_id).filter(Boolean));
+  let totalStepCost = 0;
   for (const s of llmSteps) {
     const pt = typeof s.prompt_tokens === "number" ? s.prompt_tokens : 0;
     const ct = typeof s.cached_tokens === "number" ? s.cached_tokens : 0;
@@ -426,13 +436,25 @@ export function inspectLogs({
     if (pt > peakPrompt) peakPrompt = pt;
     totalCompletion += typeof s.completion_tokens === "number" ? s.completion_tokens : 0;
     totalReasoning += typeof s.reasoning_tokens === "number" ? s.reasoning_tokens : 0;
-    totalCost += typeof s.cost === "number" ? s.cost : 0;
+    const stepCost = typeof s.cost === "number" ? s.cost : 0;
+    totalStepCost += stepCost;
+    if (!s.run_id || !completedRunIds.has(s.run_id)) {
+      totalCost += stepCost;
+    }
     totalLatencyMs += typeof s.latency_ms === "number" ? s.latency_ms : 0;
     httpRetries += typeof s.http_retries === "number" ? s.http_retries : 0;
     if (s.fallback_used) fallbackSteps += 1;
     if (s.think_leak) thinkLeaks += 1;
     if (s.dsml_leak) dsmlLeaks += 1;
     if (s.loop_detected) loopDetections += 1;
+  }
+  for (const r of runEnds) {
+    if (typeof r.cost === "number" && Number.isFinite(r.cost)) {
+      totalCost += r.cost;
+    }
+  }
+  if (totalCost === 0 && totalStepCost > 0) {
+    totalCost = totalStepCost;
   }
 
   const avgStepLatencyMs = llmSteps.length > 0 ? totalLatencyMs / llmSteps.length : 0;
@@ -447,6 +469,22 @@ export function inspectLogs({
     `- Tokens & Cost: prompt=${totalPrompt.toLocaleString()} | cached=${totalCached.toLocaleString()} (**Cache Hit: ${cacheHitPct.toFixed(1)}%**) | completion=${totalCompletion.toLocaleString()} (${totalReasoning.toLocaleString()} reasoning) | total cost=**$${totalCost.toFixed(6)}**`,
     `- Reliability & Anomalies: fallback_runs=${fallbackRuns} (steps=${fallbackSteps}) | http_retries=${httpRetries} | recoveries=${recoveries.length} | think_leak=${thinkLeaks} | dsml_leak=${dsmlLeaks} | loop_detected=${loopDetections}`,
   ];
+  if (reviewerEnds.length > 0) {
+    const revClean = reviewerEnds.filter((r) => r.verdict === "clean").length;
+    const revIssues = reviewerEnds.filter((r) => r.verdict === "issues_found").length;
+    const revErr = reviewerEnds.filter((r) => r.status === "error" || r.verdict === "error").length;
+    const revTotalFlagged = reviewerEnds.reduce(
+      (acc, r) => acc + (typeof r.issues_count === "number" ? r.issues_count : 0),
+      0
+    );
+    const revCost = reviewerEnds.reduce(
+      (acc, r) => acc + (typeof r.cost === "number" && Number.isFinite(r.cost) ? r.cost : 0),
+      0
+    );
+    lines.push(
+      `- Layer-3 Reviewers: **${reviewerEnds.length}** audits (clean=${revClean}, issues_found=${revIssues}, error=${revErr}, recoveries=${reviewerRecoveries.length}) | issues flagged=${revTotalFlagged} | reviewer cost=$${revCost.toFixed(5)}`
+    );
+  }
 
   // Tool execution health table
   if (toolExecs.length > 0) {

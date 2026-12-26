@@ -1,10 +1,10 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.2)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.3)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.9.2`)
+## Key Features (`v2.9.3`)
 
 - **3-Layer Looped Review (`Spot` & `Curve`) + Effort-Aware Anti-Loop Rules**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), effort-calibrated discipline (`low`/`medium`/`high`/`xhigh`/`max`), runtime duplicate-query & repetition-loop hardening, and an automatic final consolidation & fix pass before returning to the Planner:
   - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (default `high`; override `reviewer_effort: "max"` for critical security/auth/financial audits with strict single-pass anti-loop guardrails).
@@ -71,10 +71,10 @@ Designed to offload 100% of autonomous coding, multi-file repo audits, builds, t
 
 ## Security & Privacy Guardrails
 
-- All file operations and shell `cwd` are canonicalized via `realpath` and strictly confined inside `workspace_dir` (blocks `..`, cross-drive paths, and symlink/junction escapes).
-- Access to `~/.gemini/config/` (including `mcp_config.json`) is blocked.
-- Automatic secret redaction strips private keys, `fw_...` keys, GitHub tokens, `sk-...` keys, AWS keys, and `Bearer` tokens across commands, preloaded files, diffs, thought summaries, and JSONL logs.
-- Destructive host-level command patterns (`rm -rf /`, `format`, `shutdown`, `diskpart`, `bcdedit`, etc.) are rejected.
+- All file operations and shell `cwd` are canonicalized via `realpath` and strictly confined inside `workspace_dir` (blocks `..`, cross-drive paths, and symlink/junction escapes across direct reads and recursive walks).
+- Access to `~/.gemini/config/` (including `mcp_config.json`) is blocked, and `run_command` strips `FIREWORKS_API_KEY` from child process environments.
+- Automatic secret redaction strips private keys, `fw_...` keys, GitHub tokens, `sk-...` keys, AWS keys, and `Bearer` tokens across commands, preloaded files, live streaming snapshots, diffs, thought summaries, and JSONL logs.
+- Destructive host-level command patterns (`rm -rf /`, PowerShell root `Remove-Item -Recurse`, `format`, `shutdown`, `diskpart`, `bcdedit`, etc.) are rejected.
 
 ## CLI Log Audit
 
