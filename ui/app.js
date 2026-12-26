@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.8" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.9.9" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -734,7 +734,7 @@ function renderToolRow(run, stepNum, tc) {
         diffPill.setAttribute("data-tip", "Open Diff");
         diffPill.title = "Open Diff in sidebar";
         diffPill.appendChild(el("span", "ag-add", `+${m.added ?? 0}`));
-        diffPill.appendChild(el("span", "ag-del", `-${m.removed ?? 0}`));
+        diffPill.appendChild(el("span", "ag-del", `\u2212${m.removed ?? 0}`));
         const openDiff = (e) => {
           e.stopPropagation();
           openDiffInPane(run, stepNum, tc);

@@ -366,6 +366,7 @@ body {
   border-radius: 5px;
   cursor: pointer;
   line-height: 1.45;
+  font-variant-numeric: tabular-nums;
   transition: background 0.12s ease;
 }
 
