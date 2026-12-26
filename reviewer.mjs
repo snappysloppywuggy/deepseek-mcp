@@ -151,7 +151,7 @@ function buildReviewerSystemPrompt(
     "",
     "What to check (HIGH-SIGNAL ONLY):",
     "1. Logic bugs, off-by-one errors, race conditions, unhandled null/empty/boundary states, or broken math/security/auth invariants.",
-    "2. Cross-file regressions: renamed symbols/exports with missed callers, missing imports, or newly added modules/assets missing from build manifests, routing, registration tables, or security/allowlist configs.",
+    "2. Cross-file & shared-module regressions: renamed symbols/exports with missed callers, missing imports, newly added modules/assets missing from build manifests/routing/allowlist configs, and whenever a SHARED-FILE RIPPLE-EFFECT ALERT is listed, verify that edits to shared modules/stylesheets do not break unmodified consumers (selectors, CSS cascade/specificity, shared state, or API contracts).",
     "3. Visual, UI, or rendering defects (when visual/UI/frontend/game files or screenshots are in scope): layout overflow/clipping, broken responsive or state constraints, or unintended regressions. If screenshots are attached or listed, inspect them visually.",
     "4. Strict adherence to the task's acceptance criteria and negative boundaries (no unrequested scope creep or decorative bloat).",
     "",

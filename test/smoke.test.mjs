@@ -9,7 +9,9 @@ import { fileURLToPath } from "node:url";
 import {
   buildHandoffContinuationPrompt,
   DEFAULT_CONTEXT_HANDOFF_TOKENS,
+  detectSharedFileConsumers,
   findRecentAuditScreenshots,
+  formatSharedImpactAlert,
   getMaxReviewersBudget,
   hasUiFiles,
   isVerificationCommand,
@@ -699,7 +701,37 @@ test("v2.11.0 hooks CLI smoke: deepseek-gate-hook bypass allows edit and context
   }
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.11.0 + cached UI", async () => {
+test("v2.11.1 shared-file ripple-effect detector flags shared modules/CSS with >=2 consumers and ignores isolated/test files", () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "fw-mcp-shared-"));
+  try {
+    fs.mkdirSync(path.join(tmpWs, "web"), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs, "web", "bee-calendar.css"), ".cal { display: grid; }\n");
+    fs.writeFileSync(path.join(tmpWs, "web", "isolated-widget.js"), "export const x = 1;\n");
+    fs.writeFileSync(path.join(tmpWs, "web", "staff.html"), '<link href="bee-calendar.css">');
+    fs.writeFileSync(path.join(tmpWs, "web", "driver.html"), '<link href="bee-calendar.css">');
+    fs.writeFileSync(path.join(tmpWs, "web", "area.html"), '<link href="bee-calendar.css">');
+    fs.writeFileSync(path.join(tmpWs, "web", "calendar.test.cjs"), '// mentions bee-calendar.css');
+
+    const shared = detectSharedFileConsumers(tmpWs, [
+      "web/bee-calendar.css",
+      "web/isolated-widget.js",
+      "web/calendar.test.cjs",
+    ]);
+    assert.equal(shared.length, 1);
+    assert.equal(shared[0].file, "web/bee-calendar.css");
+    assert.equal(shared[0].totalConsumers, 3);
+    assert.deepEqual(shared[0].consumers, ["web/area.html", "web/driver.html", "web/staff.html"]);
+
+    const alert = formatSharedImpactAlert(shared);
+    assert.match(alert, /SHARED-FILE RIPPLE-EFFECT ALERT/);
+    assert.match(alert, /web\/bee-calendar\.css/);
+    assert.match(alert, /web\/staff\.html/);
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.11.1 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -733,7 +765,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.11
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.11.0");
+  assert.equal(msgs[0].result.serverInfo.version, "2.11.1");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["curve", "spot", "off"]);

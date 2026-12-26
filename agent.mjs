@@ -101,6 +101,12 @@ const UI_FILE_EXTS = new Set([
   ".ui",
 ]);
 const SKIP_SCAN_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "vendor", "target"]);
+const TEXT_CONSUMER_EXTS = new Set([
+  ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+  ".html", ".htm", ".css", ".scss", ".less", ".vue", ".svelte",
+  ".go", ".py", ".rs", ".java", ".kt", ".cs", ".swift", ".dart", ".gd", ".rb", ".php", ".c", ".cpp", ".h",
+  ".json", ".toml", ".yaml", ".yml",
+]);
 const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 const VALID_REVIEW_TIERS = new Set(["curve", "spot", "off"]);
 
@@ -198,6 +204,118 @@ export function findRecentAuditScreenshots(workspaceRoot, sinceMs = 0, maxCount 
   return results.slice(0, Math.max(0, maxCount)).map((r) => r.rel);
 }
 
+function isTestOrDocPath(relPosix) {
+  const lower = String(relPosix || "").toLowerCase();
+  return (
+    /(?:^|\/)(?:__tests__|tests?)\//.test(lower) ||
+    /\.(?:test|spec)\.[a-z0-9]+$/.test(lower) ||
+    /_test\.go$/.test(lower) ||
+    /\.(?:md|mdx|txt|rst)$/.test(lower)
+  );
+}
+
+export function detectSharedFileConsumers(
+  workspaceRoot,
+  modifiedFiles = [],
+  { minConsumers = 2, maxConsumersListed = 8, maxScanFiles = 600 } = {}
+) {
+  if (!workspaceRoot || !Array.isArray(modifiedFiles) || modifiedFiles.length === 0) return [];
+  const targets = [];
+  const seenTargets = new Set();
+  for (const raw of modifiedFiles) {
+    const rel = String(raw || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!rel || seenTargets.has(rel) || isTestOrDocPath(rel)) continue;
+    const base = path.posix.basename(rel);
+    const ext = path.posix.extname(base);
+    const stem = ext ? base.slice(0, -ext.length) : base;
+    // Skip ultra-generic filenames like index.js / main.go / app.css to avoid noisy false positives
+    if (base.length < 5 || /^(?:index|main|init|mod|lib|app|utils?)$/i.test(stem)) continue;
+    seenTargets.add(rel);
+    const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const escapedStem = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const importStemRe =
+      stem.length >= 4 && [".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py"].includes(ext.toLowerCase())
+        ? new RegExp(`(?:from|require\\(|import\\s+)[^\\n"']*["'\\/](?:\\.\\.?\\/)*${escapedStem}(?:["'\\/]|\\.[a-z]+["'])`, "i")
+        : null;
+    targets.push({
+      rel,
+      base,
+      baseRe: new RegExp(`(?:^|["'\\s\\/=(])${escapedBase}(?:["'\\s?&#)>]|$)`, "i"),
+      importStemRe,
+      consumers: [],
+    });
+  }
+  if (targets.length === 0) return [];
+
+  const candidateFiles = [];
+  const walk = (dir, depth) => {
+    if (depth > 6 || candidateFiles.length >= maxScanFiles) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (candidateFiles.length >= maxScanFiles) break;
+      const full = path.join(dir, entry.name);
+      if (isBlockedSecretPath(full) || !isInsideRoot(workspaceRoot, full)) continue;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        if (SKIP_SCAN_DIRS.has(entry.name.toLowerCase())) continue;
+        walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!TEXT_CONSUMER_EXTS.has(ext)) continue;
+        const rel = path.relative(workspaceRoot, full).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..") || isTestOrDocPath(rel)) continue;
+        candidateFiles.push({ full, rel });
+      }
+    }
+  };
+  walk(workspaceRoot, 0);
+
+  for (const cand of candidateFiles) {
+    let text;
+    try {
+      const st = fs.statSync(cand.full);
+      if (st.size === 0 || st.size > 512 * 1024) continue;
+      text = fs.readFileSync(cand.full, "utf8");
+    } catch {
+      continue;
+    }
+    for (const t of targets) {
+      if (cand.rel === t.rel) continue;
+      if (t.baseRe.test(text) || (t.importStemRe && t.importStemRe.test(text))) {
+        t.consumers.push(cand.rel);
+      }
+    }
+  }
+
+  return targets
+    .filter((t) => t.consumers.length >= minConsumers)
+    .map((t) => ({
+      file: t.rel,
+      totalConsumers: t.consumers.length,
+      consumers: t.consumers.sort().slice(0, maxConsumersListed),
+    }))
+    .sort((a, b) => b.totalConsumers - a.totalConsumers)
+    .slice(0, 6);
+}
+
+export function formatSharedImpactAlert(sharedList) {
+  if (!Array.isArray(sharedList) || sharedList.length === 0) return "";
+  const lines = [
+    "SHARED-FILE RIPPLE-EFFECT ALERT (detected from workspace imports/references):",
+    ...sharedList.map((s) => {
+      const more = s.totalConsumers > s.consumers.length ? `, +${s.totalConsumers - s.consumers.length} more` : "";
+      return `- ${s.file} -> referenced by ${s.totalConsumers} consumer(s): ${s.consumers.join(", ")}${more}`;
+    }),
+    "MANDATORY: Check cross-consumer ripple effects (DOM/CSS specificity, shared state, exported contracts, or layout regressions) across unmodified dependents before approving.",
+  ];
+  return lines.join("\n");
+}
+
 const SPAWN_REVIEWER_TOOL_DEF = {
   type: "function",
   function: {
@@ -287,7 +405,7 @@ function buildAgentSystemPrompt(
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
     "5. Batch independent tool calls in parallel within a single turn to minimize LLM round trips: group independent read-only inspections (read_file, grep_search, find_files, list_dir, read_image) together, and batch independent edit_file/write_file calls targeting different files together when their changes do not depend on each other's output. Never batch a call whose arguments depend on the output of another call in the same turn.",
-    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing test/target first until it passes, combine related flags or multiple temporary verification probes into ONE script with a short internal timeout (15-30s) and guaranteed process/browser cleanup so custom probe scripts never hang to the 180s shell timeout (for legitimate 1-3 min test suites, pass timeout_ms up to 180000 directly instead of detaching and polling with repeated Start-Sleep calls), and NEVER re-run unaffected test suites (e.g. backend/core tests when only unrelated assets or other modules changed since the last passing run). Run the full verification suite ONCE after fixes stabilize; if a tiny follow-up tweak only touches 1-2 files/targets after an already-green full sweep, re-verify ONLY those affected targets instead of repeating the entire multi-minute full suite 2-3 times. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits or leftover debug files) and verify cross-file callers, imports, build manifests, and registration/config entries whenever adding new files or changing interfaces.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing test/target first until it passes, combine related flags or multiple temporary verification probes into ONE script with a short internal timeout (15-30s) and guaranteed process/browser cleanup so custom probe scripts never hang to the 180s shell timeout (for legitimate 1-3 min test suites, pass timeout_ms up to 180000 directly instead of detaching and polling with repeated Start-Sleep calls), and NEVER re-run unaffected test suites (e.g. backend/core tests when only unrelated assets or other modules changed since the last passing run). Run the full verification suite ONCE after fixes stabilize; if a tiny follow-up tweak only touches 1-2 isolated files after an already-green full sweep, re-verify ONLY those affected targets—HOWEVER, whenever you modify a SHARED module, helper, or stylesheet imported by multiple pages/callers, inspect its consumers via grep_search and verify cross-consumer regression across affected dependents before concluding so fixing one target never silently breaks another. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits or leftover debug files) and verify cross-file callers, imports, build manifests, and registration/config entries whenever adding new files or changing interfaces.",
     "7. On Step 1 of a multi-step task, briefly map out your execution plan, target modules, and key constraints from the Orchestrator's prompt in your reasoning before launching your initial parallel read wave. On subsequent steps, prefer concrete action and verification over prolonged deliberation—once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
@@ -1461,12 +1579,16 @@ export async function runDeepseekAgent({
             if (isVerificationCommand(cmdStr)) {
               const filesToReview = [...unreviewedFiles].sort().slice(0, 12);
               const autoScreens = collectAuditScreenshots(filesToReview);
+              const sharedAlert = formatSharedImpactAlert(
+                detectSharedFileConsumers(workspaceRoot, filesToReview)
+              );
+              const baseFocus =
+                "Audit recently created/modified files in parallel while verification runs: check for logic/edge-case bugs, cross-file regressions, broken callers/imports/config registrations, visual defects in any attached screenshots, and strict adherence to task acceptance criteria.";
               const info = launchReviewerAsync({
                 label: "Auto-pipeline diff audit",
                 files: filesToReview,
                 screenshots: autoScreens,
-                focus:
-                  "Audit recently created/modified files in parallel while verification runs: check for logic/edge-case bugs, cross-file regressions, broken callers/imports/config registrations, visual defects in any attached screenshots, and strict adherence to task acceptance criteria.",
+                focus: sharedAlert ? `${baseFocus}\n\n${sharedAlert}` : baseFocus,
               });
               logEvent("reviewer_auto_pipeline", {
                 run_id: runId,
@@ -1474,6 +1596,7 @@ export async function runDeepseekAgent({
                 reviewer_num: info.num,
                 files_count: info.files.length,
                 screenshots_count: autoScreens.length,
+                shared_files_flagged: sharedAlert ? 1 : 0,
                 trigger_cmd: shortCmd(cmdStr),
               });
             }
@@ -1855,15 +1978,20 @@ export async function runDeepseekAgent({
                   .filter((p, idx, arr) => arr.indexOf(p) === idx)
                   .slice(0, 4)
               : [];
+          const finalFilesSlice = fallbackFiles.slice(0, 12);
+          const finalSharedAlert = formatSharedImpactAlert(
+            detectSharedFileConsumers(workspaceRoot, finalFilesSlice)
+          );
+          const finalBaseFocus = isDelta
+            ? "Audit files modified since the previous background review for logic/edge-case bugs, cross-file regressions, visual defects in any attached screenshots, and adherence to acceptance criteria."
+            : "Audit all modified/created files for logic/edge-case bugs, cross-file regressions, broken callers/imports/config registrations, visual defects in any attached screenshots, and strict adherence to task acceptance criteria.";
           emitProgress(step, fmtHeader(step, isDelta ? "Running Layer-3 delta audit" : "Running Layer-3 diff audit"));
           setLiveAction(runId, isDelta ? "Running Layer-3 delta audit" : "Running Layer-3 diff audit");
           launchReviewerAsync({
             label: auditLabel,
-            files: fallbackFiles.slice(0, 12),
+            files: finalFilesSlice,
             screenshots: finalScreens,
-            focus: isDelta
-              ? "Audit files modified since the previous background review for logic/edge-case bugs, cross-file regressions, visual defects in any attached screenshots, and adherence to acceptance criteria."
-              : "Audit all modified/created files for logic/edge-case bugs, cross-file regressions, broken callers/imports/config registrations, visual defects in any attached screenshots, and strict adherence to task acceptance criteria.",
+            focus: finalSharedAlert ? `${finalBaseFocus}\n\n${finalSharedAlert}` : finalBaseFocus,
           });
         }
 
