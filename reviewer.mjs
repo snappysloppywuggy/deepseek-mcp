@@ -19,8 +19,8 @@ import {
 } from "./tools.mjs";
 
 const REVIEWER_MAX_STEPS = 10;
-const REVIEWER_DIFF_CAP = 24000;
-const REVIEWER_NEW_FILE_CAP = 8000;
+export const REVIEWER_DIFF_CAP = 36000;
+const REVIEWER_NEW_FILE_CAP = 10000;
 
 function captureScopedDiff(workspaceRoot, files = []) {
   const relFiles = Array.isArray(files)
@@ -423,11 +423,22 @@ export async function runReviewSubagent({
           })
         );
 
-        for (const item of batchResults) {
+        for (let bi = 0; bi < batchResults.length; bi += 1) {
+          const item = batchResults[bi];
+          let toolOut = item.output;
+          if (bi === batchResults.length - 1) {
+            if (step === REVIEWER_MAX_STEPS - 1) {
+              toolOut += `\n\n[Review budget notice: step ${step}/${REVIEWER_MAX_STEPS}. Final tool step used — emit your concise VERDICT: CLEAN or VERDICT: ISSUES_FOUND on the next turn.]`;
+            } else if (step >= 6) {
+              toolOut += `\n\n[Review budget notice: step ${step}/${REVIEWER_MAX_STEPS}. STOP exploratory searches — emit your concise VERDICT: CLEAN or VERDICT: ISSUES_FOUND on the next turn unless verifying one confirmed bug.]`;
+            } else if (step >= 4) {
+              toolOut += `\n\n[Review budget notice: step ${step}/${REVIEWER_MAX_STEPS}. Wrap up any remaining cross-file check in 1 batched turn, then emit your VERDICT immediately.]`;
+            }
+          }
           messages.push({
             role: "tool",
             tool_call_id: item.tc.id,
-            content: item.output,
+            content: toolOut,
           });
           if (item.attachedImage) {
             attachedImages.push(item.attachedImage);

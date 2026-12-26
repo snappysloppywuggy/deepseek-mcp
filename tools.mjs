@@ -1468,6 +1468,44 @@ export function redactCommandSecrets(text) {
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
 }
 
+export function detectRedundantShellReadCommand(command) {
+  const raw = String(command || "").trim();
+  if (!raw) return null;
+  // Never block commands that redirect output to files or invoke mutations/scripts/pipelines with ForEach
+  if (/(?:^|[^2])>>?|\b(?:out-file|set-content|add-content|tee-object|remove-item|move-item|copy-item|new-item|foreach-object)\b/i.test(raw)) {
+    return null;
+  }
+  const segments = raw
+    .split(/[;\r\n]+|\&\&|\|\|/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segments.length === 0) return null;
+
+  const READ_HEAD_RE =
+    /^(?:get-childitem|gci|dir|ls|get-content|gc|type|cat|select-string|sls|grep|rg|head|tail)\b/i;
+  const PASSIVE_PIPE_RE =
+    /^(?:select-object|select|select-string|sls|where-object|where|\?|sort-object|sort|format-table|ft|format-list|fl|measure-object|measure|out-string|head|tail|wc|grep|uniq)\b/i;
+  const HARMLESS_SEG_RE = /^(?:cd|set-location|sl|pwd|get-location|write-output|echo)\b/i;
+
+  let readSegCount = 0;
+  for (const seg of segments) {
+    if (HARMLESS_SEG_RE.test(seg)) continue;
+    const pipeParts = seg.split("|").map((p) => p.trim()).filter(Boolean);
+    if (pipeParts.length === 0) continue;
+    if (!READ_HEAD_RE.test(pipeParts[0])) {
+      return null;
+    }
+    for (let i = 1; i < pipeParts.length; i += 1) {
+      if (!PASSIVE_PIPE_RE.test(pipeParts[i])) {
+        return null;
+      }
+    }
+    readSegCount += 1;
+  }
+  if (readSegCount === 0) return null;
+  return "Shell read/search blocked (0ms): use native parallel workspace tools (`list_dir`, `find_files`, `grep_search`, `read_file`) instead of shelling out for file listing, reading, or searching—they are ~100x faster and batch in parallel.";
+}
+
 async function toolRunCommand(args, ctx) {
   const command = args?.command;
   if (typeof command !== "string" || command.trim().length === 0) {
@@ -1477,6 +1515,10 @@ async function toolRunCommand(args, ctx) {
     if (re.test(command)) {
       return { ok: false, output: `Command blocked by safety policy (matched destructive pattern).` };
     }
+  }
+  const redundantReadMsg = detectRedundantShellReadCommand(command);
+  if (redundantReadMsg) {
+    return { ok: false, output: redundantReadMsg };
   }
 
   const cwdPath = resolveSafePath(ctx.workspaceRoot, args?.cwd ?? ".", { mustExist: true });

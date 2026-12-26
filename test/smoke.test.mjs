@@ -32,8 +32,12 @@ import {
   startLiveStep,
   upsertLiveReviewer,
 } from "../live-state.mjs";
-import { buildEffortDisciplineRules, parseReviewerVerdict } from "../reviewer.mjs";
-import { executeWorkspaceTool, isBlockedSecretPath } from "../tools.mjs";
+import { buildEffortDisciplineRules, parseReviewerVerdict, REVIEWER_DIFF_CAP } from "../reviewer.mjs";
+import {
+  detectRedundantShellReadCommand,
+  executeWorkspaceTool,
+  isBlockedSecretPath,
+} from "../tools.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -463,7 +467,23 @@ test("agent.mjs v2.10.1 dynamic reviewer budget, UI file detector, and recent au
   }
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.2 + cached UI", async () => {
+test("tools.mjs v2.10.3 blocks pure shell file-read/search commands at 0ms while allowing real mutations/tests", () => {
+  assert.ok(
+    detectRedundantShellReadCommand("Get-ChildItem -Name; Get-ChildItem -Name web | Select-Object -First 5")
+  );
+  assert.ok(detectRedundantShellReadCommand("Select-String -Path web/*.js -Pattern 'renderAvatar'"));
+  assert.ok(detectRedundantShellReadCommand("cd web; Get-Content staff.js | Select-Object -First 60"));
+  assert.ok(detectRedundantShellReadCommand("cat src/index.js | head -n 50"));
+
+  assert.equal(detectRedundantShellReadCommand("Get-ChildItem .tmp-*.mjs | Remove-Item -Force"), null);
+  assert.equal(detectRedundantShellReadCommand("Get-Content foo.txt > bar.txt"), null);
+  assert.equal(detectRedundantShellReadCommand("git status --short; git diff --stat"), null);
+  assert.equal(detectRedundantShellReadCommand("node --test *.test.cjs"), null);
+  assert.equal(detectRedundantShellReadCommand("Write-Output '=== TEST ==='; go test ./..."), null);
+  assert.equal(REVIEWER_DIFF_CAP, 36000);
+});
+
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.3 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -497,7 +517,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.10.2");
+  assert.equal(msgs[0].result.serverInfo.version, "2.10.3");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);
