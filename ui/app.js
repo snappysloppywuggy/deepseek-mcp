@@ -559,6 +559,13 @@ function renderToolRow(run, stepNum, tc) {
     container.appendChild(el("span", "ag-verb", "Listed"));
     container.appendChild(el("span", "ag-file", m.path || "."));
     container.appendChild(el("span", "ag-muted", `(${m.entries} items)`));
+  } else if (tc.name === "spawn_reviewer") {
+    container.appendChild(el("span", isErr ? "ag-verb ag-err" : "ag-verb", "Spawned"));
+    const labelText = m?.num ? `Reviewer #${m.num} · ${m.label || "diff audit"}` : tc.summary || "Reviewer";
+    container.appendChild(el("span", "ag-file", labelText));
+    if (m?.filesCount) {
+      container.appendChild(el("span", "ag-muted", `(${m.filesCount} files)`));
+    }
   } else {
     container.appendChild(el("span", isErr ? "ag-verb ag-err" : "ag-verb", tc.actionLabel || tc.name));
   }
@@ -695,6 +702,53 @@ function render() {
     }
   }
 
+  if (Array.isArray(run.reviewers) && run.reviewers.length > 0) {
+    for (const rev of run.reviewers) {
+      const rKey = `rev:${rev.id}`;
+      const isOpen = state.expandedTools.has(rKey);
+      const hasBody = Boolean((rev.report && rev.report.trim()) || rev.error);
+      const row = el("div", "ag-tool");
+      const btn = el("button", `ag-row${hasBody ? " expandable-row" : ""}`);
+      btn.type = "button";
+
+      const isRevRunning = rev.status === "running";
+      const isRevErr = rev.status === "error" || rev.verdict === "error";
+      const hasIssues = rev.verdict === "issues_found";
+      btn.appendChild(el("span", isRevErr ? "ag-verb ag-err" : "ag-verb", `Reviewer #${rev.num}`));
+      btn.appendChild(el("span", "ag-file", rev.label || "diff audit"));
+
+      const statusText = isRevRunning
+        ? `(${rev.effort || "high"}) · Reviewing...`
+        : isRevErr
+          ? `(${rev.effort || "high"}) · Error`
+          : hasIssues
+            ? `(${rev.effort || "high"}) · ${rev.issuesCount || 1} issue${(rev.issuesCount || 1) === 1 ? "" : "s"}`
+            : `(${rev.effort || "high"}) · Clean`;
+      btn.appendChild(el("span", hasIssues ? "ag-del" : isRevRunning ? "ag-muted" : "ag-add", statusText));
+
+      if (!isRevRunning && typeof rev.durationMs === "number" && rev.durationMs > 0) {
+        btn.appendChild(el("span", "ag-muted", formatSeconds(rev.durationMs)));
+      }
+      if (hasBody) {
+        btn.appendChild(createChevron(isOpen, "sub"));
+        btn.addEventListener("click", () => {
+          if (state.expandedTools.has(rKey)) {
+            state.expandedTools.delete(rKey);
+          } else {
+            state.expandedTools.add(rKey);
+          }
+          render();
+        });
+      }
+      row.appendChild(btn);
+      if (hasBody && isOpen) {
+        const text = rev.report && rev.report.trim() ? rev.report : rev.error || "";
+        row.appendChild(attachAutoHideScrollbar(el("pre", "ag-output", text)));
+      }
+      feed.appendChild(row);
+    }
+  }
+
   if (feed.childNodes.length === 0 && !run.error) {
     feed.appendChild(el("div", "ag-empty", run.status === "running" ? "Thinking…" : "No tool actions recorded."));
   }
@@ -708,9 +762,15 @@ function render() {
   const toolCount = countAllTools(run);
   const changedCount = countChangedFiles(run);
   const u = run.usage || {};
+  const tierLabel =
+    run.reviewTier === "spot"
+      ? `spot (${run.reasoningEffort || "high"}→high)`
+      : run.reviewTier === "curve"
+        ? "curve (low→high)"
+        : run.reasoningEffort || "high";
   const statsParts = [
     shortModel(run.model) + (run.fallbackUsed ? " (fb)" : ""),
-    run.reasoningEffort || "high",
+    tierLabel,
     `${run.status === "running" ? "working for" : "worked for"} ${formatDuration(durMs)}`,
     `${stepsCount} step${stepsCount === 1 ? "" : "s"}`,
     `${toolCount} action${toolCount === 1 ? "" : "s"}`,

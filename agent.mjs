@@ -27,7 +27,9 @@ import {
   startLiveStep,
   startLiveToolCall,
   updateLiveUsage,
+  upsertLiveReviewer,
 } from "./live-state.mjs";
+import { runReviewSubagent } from "./reviewer.mjs";
 import { getAgentHistory, resetAgentSession, saveAgentTurn } from "./sessions.mjs";
 import {
   buildMultimodalUserContent,
@@ -41,6 +43,41 @@ import {
 
 const MAX_RECOVERY_RETRIES = 2;
 const CONTEXT_WARNING_TOKENS = 250000;
+const MAX_REVIEWERS_PER_RUN = 3;
+const REVIEWER_AWAIT_TIMEOUT_MS = 90000;
+
+const SPAWN_REVIEWER_TOOL_DEF = {
+  type: "function",
+  function: {
+    name: "spawn_reviewer",
+    description:
+      "Launch a Layer-3 independent READ-ONLY Review Subagent (reasoning_effort=high, fresh context, auto-preloaded git diff + optional screenshots) asynchronously in the background after completing a logical section/module. Continue working on the next part immediately; findings are automatically delivered for consolidation before your final wrap-up (max 3 per run).",
+    parameters: {
+      type: "object",
+      properties: {
+        label: {
+          type: "string",
+          description: "Short name of the completed section/module being reviewed (e.g. 'Auth middleware & session table').",
+        },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description: "Workspace-relative file paths created or modified in this section (max 12).",
+        },
+        focus: {
+          type: "string",
+          description: "Specific invariants, risks, callers, or layout/security rules the reviewer must verify.",
+        },
+        screenshots: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional workspace-relative screenshot paths (max 4, e.g. '.tmp-ui-audit/mobile-390.png') for visual audit.",
+        },
+      },
+      required: ["label", "files", "focus"],
+    },
+  },
+};
 
 export { resetAgentSession };
 
@@ -65,7 +102,13 @@ function getGitDiffStat(workspaceRoot) {
   }
 }
 
-function buildAgentSystemPrompt(workspaceRoot, mode, maxSteps, extraSystemPrompt) {
+function buildAgentSystemPrompt(
+  workspaceRoot,
+  mode,
+  maxSteps,
+  extraSystemPrompt,
+  reviewTier = "off"
+) {
   const osNote =
     process.platform === "win32"
       ? "Windows (shell tool runs Windows PowerShell 5.1 — use ';' instead of '&&', avoid POSIX-only flags like 'rm -rf' or 'head -n')."
@@ -97,6 +140,12 @@ function buildAgentSystemPrompt(workspaceRoot, mode, maxSteps, extraSystemPrompt
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
     "10. Anti-drift guardrails: follow UI tokens/classes/layout from the plan literally (never invent unrequested gradients, shadows, borders, or decorative cards); copy user-facing microcopy verbatim; never weaken auth/validation/security checks, alter financial/tax formulas, run destructive DB/infra commands, rename public API contracts, or add new dependencies unless explicitly specified in the plan.",
   ];
+
+  if (reviewTier !== "off" && mode !== "read_only") {
+    lines.push(
+      `11. Layer-3 Review Subagents (${reviewTier.toUpperCase()} mode, Reviewer effort=high): For multi-part tasks, after completing a cohesive section/module (e.g. backend changes, CSS layout pass, or a major file group), call \`spawn_reviewer\` with { label, files, focus, screenshots? } and IMMEDIATELY continue working on the next section while the reviewer audits in the background (max ${MAX_REVIEWERS_PER_RUN} per run). When you finish all sections, any pending reviewer findings will be delivered automatically for a final consolidation & fix pass before returning to the Planner.`
+    );
+  }
 
   if (extraSystemPrompt && extraSystemPrompt.trim().length > 0) {
     lines.push("", "Additional instructions from caller:", extraSystemPrompt.trim());
@@ -204,6 +253,8 @@ function formatToolStartLabel(name, rawArgs) {
       return `Inspecting ${shortBase(obj.path)}`;
     case "run_command":
       return `Running ${shortCmd(obj.command || "")}`;
+    case "spawn_reviewer":
+      return `Spawning Reviewer · ${String(obj.label || "diff audit").slice(0, 40)}`;
     default:
       return `Calling ${name}`;
   }
@@ -243,6 +294,10 @@ function formatToolDoneLabel(name, rawArgs, toolRes) {
       const cmd = shortCmd(m?.command || obj.command || "");
       return toolRes?.ok ? `Ran ${cmd}` : `Ran ${cmd} (exit ${m?.exitCode ?? "err"})`;
     }
+    case "spawn_reviewer":
+      return m?.num
+        ? `Spawned Reviewer #${m.num} · ${String(m.label || "").slice(0, 36)}`
+        : `Spawned Reviewer`;
     default:
       return toolRes?.ok ? `Done ${name}` : `Failed ${name}`;
   }
@@ -279,6 +334,8 @@ function summarizeToolArgs(name, rawArgs) {
       const cmd = typeof obj.command === "string" ? obj.command.replace(/\s+/g, " ").trim() : "";
       return cmd.length > 90 ? `${cmd.slice(0, 90)}...` : cmd;
     }
+    case "spawn_reviewer":
+      return `${String(obj.label || "diff audit").slice(0, 60)} (${Array.isArray(obj.files) ? obj.files.length : 0} files)`;
     default:
       return "";
   }
@@ -315,6 +372,8 @@ function formatRunSummary({
   status,
   workspaceRoot,
   mode,
+  reviewTier,
+  reviewerResults = [],
   stepsUsed,
   maxSteps,
   tracker,
@@ -333,6 +392,10 @@ function formatRunSummary({
 
   const fallbackTag = fallbackUsed ? " (fallback to standard)" : "";
   const recoveryTag = recoveryRetries > 0 ? ` | recoveries=${recoveryRetries}` : "";
+  const tierTag =
+    reviewTier && reviewTier !== "off"
+      ? ` | layer3=${reviewTier}(${reasoningEffort}->high, ${reviewerResults.length} reviewer${reviewerResults.length === 1 ? "" : "s"})`
+      : "";
 
   const errEntries = Array.isArray(trace) ? trace.filter((e) => !e.ok) : [];
   const errTag = errEntries.length > 0 ? `, ${errEntries.length} err` : ", 0 errors";
@@ -346,8 +409,22 @@ function formatRunSummary({
     `- Files created: ${created.length ? created.join(", ") : "none"}`,
     `- Files modified: ${modified.length ? modified.join(", ") : "none"}`,
     `- Files deleted: ${deleted.length ? deleted.join(", ") : "none"}`,
-    `- Usage: model=${resolvedModel}${fallbackTag} | reasoning=${reasoningEffort} | calls=${usageTotals.apiCalls}${recoveryTag} | tokens=${usageTotals.promptTokens}/${usageTotals.completionTokens} (${usageTotals.reasoningTokens} reasoning) | cached=${usageTotals.cachedTokens} | cost=$${usageTotals.cost.toFixed(6)}`,
+    `- Usage: model=${resolvedModel}${fallbackTag} | reasoning=${reasoningEffort}${tierTag} | calls=${usageTotals.apiCalls}${recoveryTag} | tokens=${usageTotals.promptTokens}/${usageTotals.completionTokens} (${usageTotals.reasoningTokens} reasoning) | cached=${usageTotals.cachedTokens} | cost=$${usageTotals.cost.toFixed(6)}`,
   ];
+
+  if (Array.isArray(reviewerResults) && reviewerResults.length > 0) {
+    lines.push("", "#### Layer 3 Review Subagents");
+    for (const r of reviewerResults) {
+      const dur = formatElapsedSeconds(Math.max(1, Math.round((r.durationMs || 0) / 1000)));
+      const verdictText =
+        r.verdict === "clean"
+          ? "CLEAN"
+          : r.verdict === "issues_found"
+            ? `ISSUES_FOUND (${r.issuesCount})`
+            : `ERROR (${r.error || "failed"})`;
+      lines.push(`- Reviewer #${r.num} (${r.effort}) \`${r.label}\`: ${verdictText} · ${r.stepsUsed} steps · ${dur}`);
+    }
+  }
 
   if (usageTotals.peakPromptTokens >= CONTEXT_WARNING_TOKENS) {
     lines.push(
@@ -392,6 +469,8 @@ export async function runDeepseekAgent({
   imageDetail = null,
   workspaceDir,
   mode = "full",
+  reviewTier = "spot",
+  reviewerInstructions = null,
   sessionId = null,
   systemPrompt = null,
   maxSteps = 100,
@@ -408,15 +487,25 @@ export async function runDeepseekAgent({
 
   const validModes = new Set(["full", "edit", "read_only"]);
   const resolvedMode = validModes.has(mode) ? mode : "full";
+  const validReviewTiers = new Set(["spot", "curve", "off"]);
+  const rawTier = typeof reviewTier === "string" ? reviewTier.trim().toLowerCase() : "spot";
+  const effectiveReviewTier =
+    resolvedMode === "read_only"
+      ? "off"
+      : validReviewTiers.has(rawTier)
+        ? rawTier
+        : "spot";
+  const effectiveExecutorEffort =
+    effectiveReviewTier === "curve" ? "low" : reasoningEffort;
   const clampedMaxSteps = Math.max(1, Math.min(250, Number.isInteger(maxSteps) ? maxSteps : 100));
   const workspaceRoot = canonicalizeWorkspaceRoot(workspaceDir);
   const preloaded = preloadContextFiles(workspaceRoot, contextFiles);
 
-  const sampling = resolveSampling({ reasoningEffort, temperature, topP });
+  const sampling = resolveSampling({ reasoningEffort: effectiveExecutorEffort, temperature, topP });
   const resolvedMaxTokens = resolveMaxTokens({
     requestedMaxTokens: maxTokens,
     defaultMaxTokens,
-    reasoningEffort,
+    reasoningEffort: effectiveExecutorEffort,
   });
   const cacheKey = sessionId ? `agent-${sessionId}` : `agent-run-${randomUUID().slice(0, 12)}`;
   const runId = randomUUID().slice(0, 12);
@@ -427,9 +516,10 @@ export async function runDeepseekAgent({
     tool: "Deepseek_MCP",
     workspace_dir: workspaceRoot,
     mode: resolvedMode,
+    review_tier: effectiveReviewTier,
     session_id: sessionId,
     model,
-    reasoning_effort: reasoningEffort,
+    reasoning_effort: effectiveExecutorEffort,
     has_images: Array.isArray(images) && images.length > 0,
     preloaded_files_count: preloaded.loadedCount,
     task_preview: task,
@@ -442,12 +532,15 @@ export async function runDeepseekAgent({
     mode: resolvedMode,
     sessionId,
     model,
-    reasoningEffort,
+    reasoningEffort: effectiveExecutorEffort,
+    reviewTier: effectiveReviewTier,
     maxSteps: clampedMaxSteps,
   });
 
   // Keep system prompt and tools array 100% static across the entire run for prefix caching
-  const tools = getToolDefinitions(resolvedMode);
+  const baseTools = getToolDefinitions(resolvedMode);
+  const tools =
+    effectiveReviewTier !== "off" ? [...baseTools, SPAWN_REVIEWER_TOOL_DEF] : baseTools;
   const tracker = {
     created: new Set(),
     modified: new Set(),
@@ -489,7 +582,13 @@ export async function runDeepseekAgent({
   const messages = [
     {
       role: "system",
-      content: buildAgentSystemPrompt(workspaceRoot, resolvedMode, clampedMaxSteps, systemPrompt),
+      content: buildAgentSystemPrompt(
+        workspaceRoot,
+        resolvedMode,
+        clampedMaxSteps,
+        systemPrompt,
+        effectiveReviewTier
+      ),
     },
   ];
   if (sessionId) {
@@ -507,6 +606,70 @@ export async function runDeepseekAgent({
   let lastBatchSig = null;
   let identicalBatchStreak = 0;
   let budgetNoticeSent = false;
+  let reviewConsolidationDone = false;
+  let reviewerCounter = 0;
+  const pendingReviewerPromises = [];
+  const reviewerResults = [];
+  const parentTaskPreview = task.slice(0, 1000);
+
+  const launchReviewerAsync = ({ label, files, focus, screenshots = [] }) => {
+    reviewerCounter += 1;
+    const num = reviewerCounter;
+    const reviewerId = `${runId}:rev-${num}`;
+    const cleanFiles = Array.isArray(files)
+      ? files.map((f) => String(f || "").trim()).filter(Boolean).slice(0, 12)
+      : [];
+    const cleanScreenshots = Array.isArray(screenshots)
+      ? screenshots.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 4)
+      : [];
+    const cleanLabel = String(label || `Review #${num}`).trim().slice(0, 100);
+
+    upsertLiveReviewer(runId, {
+      id: reviewerId,
+      num,
+      label: cleanLabel,
+      effort: "high",
+      status: "running",
+      verdict: null,
+      issuesCount: 0,
+      stepsUsed: 0,
+      durationMs: null,
+      files: cleanFiles,
+      report: "",
+      error: null,
+    });
+
+    const p = runReviewSubagent({
+      parentRunId: runId,
+      reviewerNum: num,
+      label: cleanLabel,
+      files: cleanFiles,
+      focus: String(focus || "").trim(),
+      screenshots: cleanScreenshots,
+      parentTaskPreview,
+      workspaceRoot,
+      baseUrl,
+      apiKey,
+      model: resolvedModel || model,
+      fallbackModel,
+      timeoutMs,
+      defaultMaxTokens: 16384,
+      effort: "high",
+      reviewerInstructions: reviewerInstructions || "",
+      onUsage: (u, revModel, revFallback) => {
+        if (revFallback) fallbackUsed = true;
+        accumulateUsage(usageTotals, u, revModel || resolvedModel);
+        updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
+      },
+    }).then((res) => {
+      reviewerResults.push(res);
+      upsertLiveReviewer(runId, res);
+      return res;
+    });
+
+    pendingReviewerPromises.push(p);
+    return { num, reviewerId, label: cleanLabel, files: cleanFiles };
+  };
 
   const MAX_SUMMARY_CONCURRENCY = 2;
   const MAX_LLM_SUMMARIES = 100;
@@ -607,7 +770,7 @@ export async function runDeepseekAgent({
         parallel_tool_calls: true,
         temperature: sampling.temperature,
         max_tokens: resolvedMaxTokens,
-        reasoning_effort: reasoningEffort,
+        reasoning_effort: effectiveExecutorEffort,
       };
       if (sampling.top_p !== undefined) {
         payload.top_p = sampling.top_p;
@@ -747,7 +910,40 @@ export async function runDeepseekAgent({
           startLiveToolCall(runId, step, { id: tcId, name, summary, actionLabel: startLabel });
           emitProgress(step, fmtHeader(step, startLabel));
           const t0 = Date.now();
-          const toolRes = await executeWorkspaceTool(name, rawArgs, ctx);
+          let toolRes;
+          if (name === "spawn_reviewer") {
+            const parsed = parseRawArgs(rawArgs);
+            if (effectiveReviewTier === "off") {
+              toolRes = {
+                ok: false,
+                output: "Error: Layer-3 review subagents are disabled for this run (review_tier='off').",
+              };
+            } else if (reviewerCounter >= MAX_REVIEWERS_PER_RUN) {
+              toolRes = {
+                ok: false,
+                output: `Error: Maximum ${MAX_REVIEWERS_PER_RUN} review subagents reached for this run. Finish remaining edits and consolidate existing reviewer findings.`,
+              };
+            } else {
+              const info = launchReviewerAsync({
+                label: parsed.label,
+                files: parsed.files,
+                focus: parsed.focus,
+                screenshots: parsed.screenshots,
+              });
+              toolRes = {
+                ok: true,
+                output: `Layer-3 Review Subagent #${info.num} ('${info.label}', read-only, reasoning_effort=high, ${info.files.length} files) launched asynchronously in background. Continue with your next task section immediately; findings will be consolidated automatically before final wrap-up.`,
+                meta: {
+                  kind: "spawn_reviewer",
+                  num: info.num,
+                  label: info.label,
+                  filesCount: info.files.length,
+                },
+              };
+            }
+          } else {
+            toolRes = await executeWorkspaceTool(name, rawArgs, ctx);
+          }
           const durationMs = Date.now() - t0;
           const doneLabel = formatToolDoneLabel(name, rawArgs, toolRes);
           finishLiveToolCall(runId, step, tcId, {
@@ -885,6 +1081,77 @@ export async function runDeepseekAgent({
       } else if (!finalText) {
         finalText = `Agent finished with empty content (finish_reason: ${finishReason ?? "unknown"}).`;
       }
+
+      // Layer-3 Looped Review Consolidation (Spot / Curve)
+      if (effectiveReviewTier !== "off" && !reviewConsolidationDone && step < clampedMaxSteps) {
+        const touchedFiles = [...new Set([...tracker.created, ...tracker.modified])].sort();
+        if (pendingReviewerPromises.length === 0 && touchedFiles.length > 0) {
+          emitProgress(step, fmtHeader(step, "Running Layer-3 diff audit"));
+          setLiveAction(runId, "Running Layer-3 diff audit");
+          launchReviewerAsync({
+            label: "Final diff audit",
+            files: touchedFiles.slice(0, 12),
+            focus:
+              "Audit all modified/created files for logic bugs, cross-file regressions, missing route/CSP allowlists, CSS layout defects, and strict adherence to task acceptance criteria.",
+          });
+        }
+
+        if (pendingReviewerPromises.length > 0) {
+          emitProgress(step, fmtHeader(step, "Awaiting Layer-3 reviewers"));
+          setLiveAction(runId, "Awaiting Layer-3 reviewers");
+          await Promise.race([
+            Promise.allSettled(pendingReviewerPromises),
+            new Promise((resolve) => setTimeout(resolve, REVIEWER_AWAIT_TIMEOUT_MS)),
+          ]);
+        }
+
+        reviewConsolidationDone = true;
+        const flagged = reviewerResults
+          .filter((r) => r && r.verdict === "issues_found" && r.report)
+          .sort((a, b) => a.num - b.num);
+
+        if (flagged.length > 0) {
+          const instantTldr = reasoningContent.trim()
+            ? buildHeuristicThoughtTldr(reasoningContent, ["Consolidating Layer-3 reviews"])
+            : "";
+          markLiveStepDone(runId, step, {
+            content: finalText,
+            reasoning: reasoningContent,
+            thinkingSummary: instantTldr,
+            thinkingDurationMs: thoughtMs,
+          });
+          enqueueThoughtSummary(step, reasoningContent, ["Consolidating Layer-3 reviews"], instantTldr);
+
+          const draftAssistantMsg = { role: "assistant", content: finalText };
+          if (reasoningContent) {
+            draftAssistantMsg.reasoning_content = reasoningContent;
+          }
+          messages.push(draftAssistantMsg);
+
+          const reviewDigest = flagged
+            .map(
+              (r) =>
+                `### Reviewer #${r.num} (${r.effort}) — ${r.label} [${r.issuesCount} issue(s)]\n${r.report}`
+            )
+            .join("\n\n");
+          messages.push({
+            role: "user",
+            content: [
+              "LAYER-3 INDEPENDENT REVIEW FINDINGS (CONSOLIDATION PASS):",
+              "Your independent high-effort review subagent(s) audited your changes and flagged the following potential defects.",
+              "Carefully evaluate each finding against the actual code:",
+              "- Fix every genuine bug, regression, missing allowlist, or layout defect cleanly.",
+              "- If a finding is a verified false positive, note briefly why in your final report.",
+              "- Re-run relevant verification tests after any fix, then emit your concise final report (do NOT call spawn_reviewer again).",
+              "",
+              reviewDigest,
+            ].join("\n"),
+          });
+          emitProgress(step, fmtHeader(step, `Consolidating ${flagged.length} review(s)`));
+          continue;
+        }
+      }
+
       const instantTldr = reasoningContent.trim()
         ? buildHeuristicThoughtTldr(reasoningContent, ["Preparing final summary"])
         : "";
@@ -924,7 +1191,7 @@ export async function runDeepseekAgent({
           messages,
           temperature: sampling.temperature,
           max_tokens: resolvedMaxTokens,
-          reasoning_effort: reasoningEffort,
+          reasoning_effort: effectiveExecutorEffort,
         };
         if (sampling.top_p !== undefined) {
           wrapPayload.top_p = sampling.top_p;
@@ -1042,9 +1309,11 @@ export async function runDeepseekAgent({
     tool: "Deepseek_MCP",
     workspace_dir: workspaceRoot,
     mode: resolvedMode,
+    review_tier: effectiveReviewTier,
+    reviewers_count: reviewerResults.length,
     session_id: sessionId,
     model_used: resolvedModel,
-    reasoning_effort: reasoningEffort,
+    reasoning_effort: effectiveExecutorEffort,
     status,
     duration_ms: Date.now() - runStartMs,
     steps_used: stepsUsed,
@@ -1095,13 +1364,15 @@ export async function runDeepseekAgent({
     status,
     workspaceRoot,
     mode: resolvedMode,
+    reviewTier: effectiveReviewTier,
+    reviewerResults: [...reviewerResults].sort((a, b) => a.num - b.num),
     stepsUsed,
     maxSteps: clampedMaxSteps,
     tracker,
     trace,
     includeTrace,
     resolvedModel,
-    reasoningEffort,
+    reasoningEffort: effectiveExecutorEffort,
     usageTotals,
     fallbackUsed,
     recoveryRetries,

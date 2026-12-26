@@ -1,12 +1,16 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.8.0)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.0)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.8.0`)
+## Key Features (`v2.9.0`)
 
-- **Autonomous Coding Agent (`Deepseek_MCP`)**: Workspace-bounded tool loop (`list_dir`, `find_files`, `grep_search`, `read_file`, `read_image`, `edit_file`, `write_file`, `delete_file`, `run_command`) with `full`, `edit`, and `read_only` modes.
+- **3-Layer Looped Review (`Spot` & `Curve`)**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), and an automatic final consolidation & fix pass before returning to the Planner:
+  - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (`high`).
+  - **`curve`**: Layer-2 Executor (`low`) + Layer-3 Review Subagents (`high`) for fast, lower-cost execution on well-pinpointed tasks.
+  - **`reviewer_instructions` & `system_prompt`**: Layer concise task-specific rules on top of default Executor and Reviewer guidelines.
+- **Autonomous Coding Agent (`Deepseek_MCP`)**: Workspace-bounded tool loop (`list_dir`, `find_files`, `grep_search`, `read_file`, `read_image`, `edit_file`, `write_file`, `delete_file`, `run_command`, plus async `spawn_reviewer`) with `full`, `edit`, and `read_only` modes.
 - **Interactive MCP App Live UI (`ui://deepseek/live.html` & `ui://deepseek/monitor.html`)**:
   - Collapsed-by-default inline card per tool call (`DeepSeek MCP Agent worked for Xs >`) — strictly sandboxed per run.
   - Real-time progress notifications (`Thinking Xs`, `Preparing tools Xs`, `Writing response Xs`) + live chronological feed.
@@ -59,6 +63,7 @@ Designed to offload 100% of autonomous coding, multi-file repo audits, builds, t
 | `FIREWORKS_MODEL` | `accounts/fireworks/routers/deepseek-v4p1-flash-1214-ultrafast` | Primary Fireworks model/router ID. |
 | `FIREWORKS_FALLBACK_MODEL` | `accounts/fireworks/models/deepseek-v4p1-flash-1214` | Fallback model on HTTP `429`/`503`. |
 | `FIREWORKS_REASONING_EFFORT` | `high` | Default effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`). |
+| `FIREWORKS_REVIEW_TIER` | `spot` | Default Layer-3 review mode (`spot`, `curve`, or `off`). |
 | `FIREWORKS_MAX_TOKENS` | `32768` | Default completion cap (auto-floors to `65536` for `max`). |
 | `FIREWORKS_MAX_STEPS` | `100` | Default max tool-loop steps (cap `250`). |
 | `FIREWORKS_TIMEOUT_MS` | `180000` | Per-request API timeout in milliseconds. |

@@ -41,11 +41,15 @@ const FALLBACK_MODEL =
     : "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 
 const VALID_REASONING_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+const VALID_REVIEW_TIERS = new Set(["spot", "curve", "off"]);
 
 const rawReasoningEffort = (process.env.FIREWORKS_REASONING_EFFORT || "high").trim().toLowerCase();
 const DEFAULT_REASONING_EFFORT = VALID_REASONING_EFFORTS.has(rawReasoningEffort)
   ? rawReasoningEffort
   : "high";
+
+const rawReviewTier = (process.env.FIREWORKS_REVIEW_TIER || "spot").trim().toLowerCase();
+const DEFAULT_REVIEW_TIER = VALID_REVIEW_TIERS.has(rawReviewTier) ? rawReviewTier : "spot";
 
 const parsedMaxTokens = Number.parseInt(process.env.FIREWORKS_MAX_TOKENS || "32768", 10);
 const DEFAULT_MAX_TOKENS =
@@ -155,6 +159,16 @@ const TOOLS = [
           enum: ["full", "edit", "read_only"],
           description:
             "Permission mode: 'full' (read+edit+shell, default), 'edit' (read+edit without shell), or 'read_only' (inspect/search only).",
+        },
+        review_tier: {
+          type: "string",
+          enum: ["spot", "curve", "off"],
+          description: `3-Layer Looped Review mode (default: '${DEFAULT_REVIEW_TIER}' in full/edit mode; auto-off in read_only). 'spot' = Executor high + async Layer-3 Review Subagents high; 'curve' = Executor low + Reviewer high; 'off' = disable Layer-3 reviewers.`,
+        },
+        reviewer_instructions: {
+          type: "string",
+          description:
+            "Optional concise task-specific review rules/invariants layered on top of the Layer-3 Review Subagent's default audit checklist (e.g. route/CSP allowlist rules, layout budgets, domain invariants).",
         },
         session_id: {
           type: "string",
@@ -723,6 +737,13 @@ async function handleRunDeepseekAgent(args, progressToken) {
       ? args.max_steps
       : DEFAULT_MAX_STEPS;
   const mode = typeof args?.mode === "string" ? args.mode.trim().toLowerCase() : "full";
+  const rawArgTier =
+    typeof args?.review_tier === "string" ? args.review_tier.trim().toLowerCase() : "";
+  const reviewTier = VALID_REVIEW_TIERS.has(rawArgTier) ? rawArgTier : DEFAULT_REVIEW_TIER;
+  const reviewerInstructions =
+    typeof args?.reviewer_instructions === "string" && args.reviewer_instructions.trim().length > 0
+      ? args.reviewer_instructions
+      : null;
   const includeTrace = args?.include_trace === true;
 
   const onProgress =
@@ -759,6 +780,8 @@ async function handleRunDeepseekAgent(args, progressToken) {
       imageDetail: args?.image_detail,
       workspaceDir: args?.workspace_dir,
       mode,
+      reviewTier,
+      reviewerInstructions,
       sessionId,
       systemPrompt,
       maxSteps,
@@ -868,7 +891,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.8.2",
+            version: "2.9.0",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,

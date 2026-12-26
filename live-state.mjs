@@ -107,6 +107,7 @@ export function startLiveRun({
   sessionId,
   model,
   reasoningEffort,
+  reviewTier,
   maxSteps,
 }) {
   const taskStr = typeof task === "string" ? task.trim() : "";
@@ -126,6 +127,8 @@ export function startLiveRun({
     sessionId: sessionId || null,
     model: model || "",
     reasoningEffort: reasoningEffort || "high",
+    reviewTier: reviewTier || "off",
+    reviewers: [],
     fallbackUsed: false,
     currentStep: 0,
     maxSteps: maxSteps || 100,
@@ -252,6 +255,39 @@ export function updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUse
       cost: usageTotals.cost ?? 0,
       cacheHitPct: computeCacheHitPct(usageTotals),
     };
+  }
+  run.seq += 1;
+}
+
+export function upsertLiveReviewer(runId, reviewerObj) {
+  const run = runs.get(runId);
+  if (!run || !reviewerObj || !reviewerObj.id) return;
+  if (!Array.isArray(run.reviewers)) run.reviewers = [];
+  const clean = {
+    id: reviewerObj.id,
+    num: reviewerObj.num ?? run.reviewers.length + 1,
+    label: capHead(redactCommandSecrets(String(reviewerObj.label || "Review")), 120),
+    effort: reviewerObj.effort || "high",
+    status: reviewerObj.status || "running",
+    verdict: reviewerObj.verdict || null,
+    issuesCount: typeof reviewerObj.issuesCount === "number" ? reviewerObj.issuesCount : 0,
+    stepsUsed: typeof reviewerObj.stepsUsed === "number" ? reviewerObj.stepsUsed : 0,
+    durationMs: typeof reviewerObj.durationMs === "number" ? reviewerObj.durationMs : null,
+    files: Array.isArray(reviewerObj.files) ? reviewerObj.files.slice(0, 12) : [],
+    report:
+      typeof reviewerObj.report === "string"
+        ? capHead(redactCommandSecrets(reviewerObj.report), 6000)
+        : "",
+    error:
+      typeof reviewerObj.error === "string" && reviewerObj.error
+        ? capHead(redactCommandSecrets(reviewerObj.error), 400)
+        : null,
+  };
+  const idx = run.reviewers.findIndex((r) => r.id === clean.id);
+  if (idx >= 0) {
+    run.reviewers[idx] = { ...run.reviewers[idx], ...clean };
+  } else {
+    run.reviewers.push(clean);
   }
   run.seq += 1;
 }
@@ -437,6 +473,8 @@ export function getLiveRunSnapshot({
       sessionId: run.sessionId,
       model: run.model,
       reasoningEffort: run.reasoningEffort,
+      reviewTier: run.reviewTier || "off",
+      reviewers: Array.isArray(run.reviewers) ? run.reviewers.map((r) => ({ ...r })) : [],
       fallbackUsed: run.fallbackUsed,
       currentStep: run.currentStep,
       maxSteps: run.maxSteps,
