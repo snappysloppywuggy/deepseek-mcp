@@ -217,6 +217,10 @@ test("fireworks.mjs formatting, thought cleanup, and output hardening", () => {
     cleanThoughtTldr("Thought: Step 4: Auth middleware skips token validation."),
     "Auth middleware skips token validation."
   );
+  assert.equal(
+    cleanThoughtTldr("Para one.\n\nPara two.\n\nPara three.\n\nPara four.", 3),
+    "Para one.\n\nPara two.\n\nPara three."
+  );
   assert.equal(detectRepetitionLoop("Hmm. ".repeat(12) + "padding text here to exceed length threshold cleanly"), true);
   assert.equal(detectRepetitionLoop("Normal distinct engineering reasoning sentence without repetition."), false);
 
@@ -483,7 +487,7 @@ test("tools.mjs v2.10.3 blocks pure shell file-read/search commands at 0ms while
   assert.equal(REVIEWER_DIFF_CAP, 36000);
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.3 + cached UI", async () => {
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.4 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -517,7 +521,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.10.3");
+  assert.equal(msgs[0].result.serverInfo.version, "2.10.4");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);

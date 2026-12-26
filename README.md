@@ -1,10 +1,10 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.10.3)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.10.4)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.10.3`)
+## Key Features (`v2.10.4`)
 
 - **Automatic In-Flight Context Handoff (256K Threshold) + Dynamic Reviewer Continuity**: Prevents long-context degradation ("context rot") on heavy multi-file runs by automatically checkpointing once `prompt_tokens` reaches **`256,000`** (`FIREWORKS_HANDOFF_TOKENS`, `0` to disable, max 2 handoffs / 3 segments per run). The retiring segment generates a structured delegation brief (`Completed`, `Remaining`, `Key Codebase Facts`, `Dead Ends`, `Verification Status`) while retaining `tools` (`tool_choice: "none"`) for prefix cache preservation, rotates seamlessly into a fresh DeepSeek MCP segment (`cacheKey-seg2/3`), grants **+1 bonus Layer-3 Reviewer slot per handoff** (up to 5 total), awaits pending reviewers even on `max_steps_reached`, and automatically attaches recent workspace visual/test screenshots (`screenshots/`, `test-results/`, `.tmp-ui-audit/`, `read_image`) to Layer-3 Reviewers when visual/UI files are in scope.
 

@@ -522,7 +522,7 @@ export function formatElapsedSeconds(totalSec) {
   return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
 }
 
-export function cleanThoughtTldr(text) {
+export function cleanThoughtTldr(text, maxParagraphs = 2) {
   let s = typeof text === "string" ? text.replace(/\r\n/g, "\n").trim() : "";
   if (!s) return "";
   for (let i = 0; i < 6; i += 1) {
@@ -533,6 +533,7 @@ export function cleanThoughtTldr(text) {
     if (next === s) break;
     s = next;
   }
+  const cap = Number.isInteger(maxParagraphs) && maxParagraphs >= 1 ? maxParagraphs : 2;
   const paragraphs = s
     .split(/\n{2,}/)
     .map((p) =>
@@ -544,7 +545,7 @@ export function cleanThoughtTldr(text) {
         .trim()
     )
     .filter(Boolean)
-    .slice(0, 2)
+    .slice(0, cap)
     .map((p) => (/^[a-z]/.test(p) ? p[0].toUpperCase() + p.slice(1) : p));
   return paragraphs.join("\n\n");
 }
@@ -580,9 +581,10 @@ export async function summarizeThoughtText({
       return null;
     }
     const trimmed = reasoning.trim();
+    const isDeepReasoning = trimmed.length >= 1800;
     const excerpt =
-      trimmed.length > 2600
-        ? `${trimmed.slice(0, 1300)}\n...\n${trimmed.slice(-1300)}`
+      trimmed.length > 3600
+        ? `${trimmed.slice(0, 1800)}\n...\n${trimmed.slice(-1800)}`
         : trimmed;
     const actionsLine =
       Array.isArray(actionLabels) && actionLabels.length > 0
@@ -593,6 +595,9 @@ export async function summarizeThoughtText({
         ? `\nAvoid starting with any of these recently used opening words: ${recentOpeners.slice(-5).join(", ")}`
         : "";
     const userPrompt = `${excerpt}${actionsLine}${recentLine}`;
+    const lengthGuidance = isDeepReasoning
+      ? "2. Explain CAUSE -> EFFECT -> DECISION clearly. Since this reasoning covers substantial planning or root-cause analysis, use 2-3 short, information-dense paragraphs separated by blank lines (~85-150 words total) covering the key plan/constraints, root causes, and concrete resolution—never pad with filler."
+      : "2. Explain CAUSE -> EFFECT -> DECISION (why something happens or what risk/constraint matters, then the concrete resolution). Do not pad trivial steps: use 1 sharp sentence (~18-35 words) for simple steps, or 1-2 short paragraphs separated by a blank line (2-4 sentences, ~45-95 words) for multi-part plans or trade-offs.";
 
     const url = `${baseUrl}/chat/completions`;
     const response = await fetchImpl(url, {
@@ -606,7 +611,7 @@ export async function summarizeThoughtText({
         stream: false,
         reasoning_effort: "none",
         temperature: 0.35,
-        max_tokens: 240,
+        max_tokens: isDeepReasoning ? 360 : 240,
         messages: [
           {
             role: "system",
@@ -614,7 +619,7 @@ export async function summarizeThoughtText({
               "Distill an AI coding agent's raw chain-of-thought into a crisp, calm, explanatory engineering note matching Gemini's Thinking style.",
               "Core style rules:",
               "1. Lead directly with the TECHNICAL SUBJECT, CONSTRAINT, SYMPTOM, OR ROOT CAUSE (a concrete noun phrase)—NEVER narrate tool clicks.",
-              "2. Explain CAUSE -> EFFECT -> DECISION (why something happens or what risk/constraint matters, then the concrete resolution). Do not pad trivial steps: use 1 sharp sentence (~18-35 words) for simple steps, or 1-2 short paragraphs separated by a blank line (2-4 sentences, ~45-90 words) for root-cause analysis or multi-part trade-offs.",
+              lengthGuidance,
               "3. STRICTLY BANNED OPENING WORDS (never start a sentence or paragraph with these repetitive gerunds): Inspecting, Checking, Reading, Examining, Looking, Searching, Analyzing, Auditing, Reviewing, Opening, Fetching, Listing, Scanning, Running, Verifying, Updating, Editing.",
               "4. STRICTLY FORBIDDEN ANYWHERE: first-person ('I', 'me', 'my', 'we', 'let's', 'let me'), meta-talk ('The agent', 'The model', 'The assistant'), fillers ('Okay', 'Hmm', 'Wait', 'Actually', 'Now'), raw code blocks, bullet lists, markdown headings, step numbers ('Step X:'), or prefixes ('Think:', 'Thought:', 'TL;DR:', 'Summary:').",
               "5. Match the primary language of the reasoning.",
@@ -636,7 +641,7 @@ export async function summarizeThoughtText({
     }
     const data = await response.json();
     const raw = data?.choices?.[0]?.message?.content;
-    const cleaned = cleanThoughtTldr(sanitizeContent(raw, "").content);
+    const cleaned = cleanThoughtTldr(sanitizeContent(raw, "").content, isDeepReasoning ? 3 : 2);
     if (!cleaned) {
       return null;
     }
