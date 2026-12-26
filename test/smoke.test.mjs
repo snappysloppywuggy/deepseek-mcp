@@ -288,7 +288,7 @@ test("live-state.mjs redacts secrets during live streaming and preserves reviewe
   assert.match(errInline.run.steps[0].thinking, /REDACTED_FIREWORKS_KEY/);
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.5 + cached UI", async () => {
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.6 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -322,7 +322,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.9.
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.9.5");
+  assert.equal(msgs[0].result.serverInfo.version, "2.9.6");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);

@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.5" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.9.6" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -177,39 +177,254 @@ function shortModel(m) {
   return parts[parts.length - 1];
 }
 
-function fileExtBadge(filename) {
-  const s = String(filename || "").toLowerCase();
-  const dot = s.lastIndexOf(".");
-  const ext = dot >= 0 ? s.slice(dot + 1) : "";
+function createSvgEl(tag, attrs = {}) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    node.setAttribute(k, String(v));
+  }
+  return node;
+}
+
+function createFileIcon(filename) {
+  const raw = String(filename || "");
+  const base = raw.split(/[\\/]/).pop().toLowerCase();
+  const dot = base.lastIndexOf(".");
+  const ext = dot >= 0 ? base.slice(dot + 1) : "";
+  const svg = createSvgEl("svg", {
+    class: "ag-file-icon",
+    viewBox: "0 0 16 16",
+    "aria-hidden": "true",
+  });
+
+  // package.json -> green Node hexagon (Antigravity native style)
+  if (base === "package.json" || base === "package-lock.json") {
+    svg.appendChild(
+      createSvgEl("path", {
+        d: "M8 1.4L13.6 4.6v6.8L8 14.6L2.4 11.4V4.6L8 1.4z",
+        fill: "none",
+        stroke: "#5ec269",
+        "stroke-width": "1.35",
+        "stroke-linejoin": "round",
+      })
+    );
+    const t = createSvgEl("text", {
+      x: "8",
+      y: "10.3",
+      "text-anchor": "middle",
+      fill: "#5ec269",
+      "font-size": "5.8",
+      "font-weight": "700",
+      "font-family": "system-ui, sans-serif",
+    });
+    t.textContent = "JS";
+    svg.appendChild(t);
+    return svg;
+  }
+
   switch (ext) {
     case "js":
     case "mjs":
     case "cjs":
-    case "jsx":
-      return { label: "JS", cls: "ext-js" };
+    case "jsx": {
+      const t = createSvgEl("text", {
+        x: "8",
+        y: "11.6",
+        "text-anchor": "middle",
+        fill: "#e5c03c",
+        "font-size": "9.4",
+        "font-weight": "700",
+        "letter-spacing": "-0.4",
+        "font-family": "system-ui, -apple-system, sans-serif",
+      });
+      t.textContent = "JS";
+      svg.appendChild(t);
+      return svg;
+    }
     case "ts":
     case "mts":
-    case "tsx":
-      return { label: "TS", cls: "ext-ts" };
-    case "py":
-      return { label: "PY", cls: "ext-py" };
-    case "md":
-      return { label: "M↓", cls: "ext-md" };
-    case "json":
-    case "jsonc":
-      return { label: "{}", cls: "ext-json" };
-    case "go":
-      return { label: "GO", cls: "ext-go" };
+    case "cts":
+    case "tsx": {
+      const t = createSvgEl("text", {
+        x: "8",
+        y: "11.6",
+        "text-anchor": "middle",
+        fill: "#4da6ff",
+        "font-size": "9.4",
+        "font-weight": "700",
+        "letter-spacing": "-0.4",
+        "font-family": "system-ui, -apple-system, sans-serif",
+      });
+      t.textContent = "TS";
+      svg.appendChild(t);
+      return svg;
+    }
+    case "go": {
+      // Cyan Go speed-lines + GO curves (matches Antigravity's native Go icon)
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M1.3 6.3h2.1M1 8.3h1.8M1.7 10.2h1.6",
+          stroke: "#29b6f6",
+          "stroke-width": "1.1",
+          "stroke-linecap": "round",
+        })
+      );
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M8.8 6.4A2.1 2.1 0 1 0 9 8.6H7.2",
+          fill: "none",
+          stroke: "#29b6f6",
+          "stroke-width": "1.35",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      svg.appendChild(
+        createSvgEl("circle", {
+          cx: "12.5",
+          cy: "8.1",
+          r: "2.05",
+          fill: "none",
+          stroke: "#29b6f6",
+          "stroke-width": "1.35",
+        })
+      );
+      return svg;
+    }
     case "css":
-      return { label: "CS", cls: "ext-css" };
+    case "scss":
+    case "less": {
+      // Sky-blue curly braces { } (matches Antigravity's native CSS icon)
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M6 3.5c-1.1 0-1.4.6-1.4 1.5v1.6c0 .8-.5 1.4-1.2 1.4.7 0 1.2.6 1.2 1.4V11c0 .9.3 1.5 1.4 1.5M10 3.5c1.1 0 1.4.6 1.4 1.5v1.6c0 .8.5 1.4 1.2 1.4-.7 0-1.2.6-1.2 1.4V11c0 .9-.3 1.5-1.4 1.5",
+          fill: "none",
+          stroke: "#42a5f5",
+          "stroke-width": "1.35",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
+    case "json":
+    case "jsonc": {
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M6 3.5c-1.1 0-1.4.6-1.4 1.5v1.6c0 .8-.5 1.4-1.2 1.4.7 0 1.2.6 1.2 1.4V11c0 .9.3 1.5 1.4 1.5M10 3.5c1.1 0 1.4.6 1.4 1.5v1.6c0 .8.5 1.4 1.2 1.4-.7 0-1.2.6-1.2 1.4V11c0 .9-.3 1.5-1.4 1.5",
+          fill: "none",
+          stroke: "#e2b93d",
+          "stroke-width": "1.35",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
     case "html":
     case "htm":
-      return { label: "HT", cls: "ext-html" };
+    case "xml": {
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M5.4 4.8L2.2 8l3.2 3.2M10.6 4.8L13.8 8l-3.2 3.2M8.9 3.8L7.1 12.2",
+          fill: "none",
+          stroke: "#e86f3a",
+          "stroke-width": "1.35",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
+    case "md":
+    case "mdx": {
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M2.2 11.4V4.8l2.5 3.1 2.5-3.1v6.6M11.6 4.8v6.2M9.6 9.1l2 2.1 2-2.1",
+          fill: "none",
+          stroke: "#6cb6ff",
+          "stroke-width": "1.3",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
+    case "py": {
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M8 2.2c-2 0-2.8.8-2.8 2v1.6h3.2v.7H4.3c-1.1 0-2 .8-2 2.3s.8 2.3 1.8 2.3h1v-1.4c0-1.1.9-2 2-2h2.7c.9 0 1.6-.7 1.6-1.6V4.2c0-1.2-.9-2-3.4-2z",
+          fill: "#4b8bbe",
+        })
+      );
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M8 13.8c2 0 2.8-.8 2.8-2v-1.6H7.6v-.7h4.1c1.1 0 2-.8 2-2.3s-.8-2.3-1.8-2.3h-1v1.4c0 1.1-.9 2-2 2H6.2c-.9 0-1.6.7-1.6 1.6v1.9c0 1.2.9 2 3.4 2z",
+          fill: "#ffd43b",
+        })
+      );
+      return svg;
+    }
     case "sh":
+    case "bash":
+    case "zsh":
     case "ps1":
-      return { label: "SH", cls: "ext-sh" };
-    default:
-      return ext ? { label: ext.slice(0, 2).toUpperCase(), cls: "ext-def" } : null;
+    case "bat":
+    case "cmd": {
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M3 5l3.2 3L3 11M7.6 11h5.2",
+          fill: "none",
+          stroke: "#5ec269",
+          "stroke-width": "1.4",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
+    case "png":
+    case "jpg":
+    case "jpeg":
+    case "webp":
+    case "gif":
+    case "svg": {
+      svg.appendChild(
+        createSvgEl("rect", {
+          x: "2.2",
+          y: "3",
+          width: "11.6",
+          height: "10",
+          rx: "1.6",
+          fill: "none",
+          stroke: "#b392f0",
+          "stroke-width": "1.25",
+        })
+      );
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M3.4 11.4l2.8-3 2.2 2.2 1.8-1.9 2.4 2.7",
+          fill: "none",
+          stroke: "#b392f0",
+          "stroke-width": "1.2",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
+    default: {
+      svg.appendChild(
+        createSvgEl("path", {
+          d: "M4.2 2.3h5l2.8 2.8v8.6H4.2V2.3zM9 2.3v3h3",
+          fill: "none",
+          stroke: "#8c929c",
+          "stroke-width": "1.2",
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+        })
+      );
+      return svg;
+    }
   }
 }
 
@@ -404,11 +619,10 @@ function createFilePill(run, m, extraRangeText = "") {
   pill.setAttribute("role", "button");
   pill.setAttribute("tabindex", "0");
   pill.title = `Open in sidebar: ${m.rel || m.file}${extraRangeText ? ` ${extraRangeText}` : ""}`;
-  const badge = fileExtBadge(m.file);
-  if (badge) pill.appendChild(el("span", `ext-badge ${badge.cls}`, badge.label));
+  pill.appendChild(createFileIcon(m.file));
   pill.appendChild(el("span", "ag-file", m.file));
   if (extraRangeText) {
-    pill.appendChild(el("span", "ag-muted", extraRangeText));
+    pill.appendChild(el("span", "ag-range", extraRangeText));
   }
 
   let startLine = null;
@@ -534,8 +748,7 @@ function renderToolRow(run, stepNum, tc) {
     }
   } else if (tc.name === "delete_file" && m) {
     container.appendChild(el("span", isErr ? "ag-verb ag-err" : "ag-verb", isErr ? "Delete failed" : "Deleted"));
-    const badge = fileExtBadge(m.file);
-    if (badge) container.appendChild(el("span", `ext-badge ${badge.cls}`, badge.label));
+    container.appendChild(createFileIcon(m.file));
     container.appendChild(el("span", "ag-file", m.file));
   } else if (tc.name === "read_image" && m) {
     container.appendChild(el("span", "ag-verb", "Inspected"));
@@ -606,8 +819,6 @@ function render() {
   toggleBtn.type = "button";
 
   const left = el("div", "header-left");
-  const dot = el("span", `dot ${state.cancelled ? "error" : run ? run.status : "running"}`);
-  left.appendChild(dot);
   appendHeaderTitle(left, run);
   toggleBtn.appendChild(left);
   toggleBtn.appendChild(createChevron(isExpanded, "primary"));
