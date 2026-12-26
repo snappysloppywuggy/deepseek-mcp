@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import {
   callFireworksChatStream,
@@ -37,6 +38,8 @@ import {
   canonicalizeWorkspaceRoot,
   executeWorkspaceTool,
   getToolDefinitions,
+  isBlockedSecretPath,
+  isInsideRoot,
   isReadOnlyTool,
   preloadContextFiles,
   redactCommandSecrets,
@@ -65,9 +68,80 @@ const HANDOFF_EXTRACTION_PROMPT = [
   "- Exact test/build/audit commands already passed vs still needed after remaining edits.",
 ].join("\n");
 const MAX_REVIEWERS_PER_RUN = 3;
+const MAX_REVIEWER_HANDOFF_BONUS = 2;
 const REVIEWER_AWAIT_TIMEOUT_MS = 90000;
 const REVIEWER_DEEP_AWAIT_TIMEOUT_MS = 150000;
+const REVIEWER_MAX_STEPS_AWAIT_TIMEOUT_MS = 30000;
+const AUDIT_SCREENSHOT_DIRS = new Set([
+  ".tmp-ui-audit",
+  "tmp-ui-audit",
+  ".ui-audit",
+  "ui-audit-screenshots",
+]);
+const SCREENSHOT_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+const UI_FILE_EXTS = new Set([".css", ".scss", ".less", ".html", ".htm", ".jsx", ".tsx", ".vue", ".svelte"]);
+const SKIP_SCAN_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "vendor", "target"]);
 const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+export function getMaxReviewersBudget(handoffsCount = 0) {
+  const bonus = Math.max(0, Math.min(MAX_REVIEWER_HANDOFF_BONUS, Number.isFinite(handoffsCount) ? handoffsCount : 0));
+  return MAX_REVIEWERS_PER_RUN + bonus;
+}
+
+export function hasUiFiles(files = []) {
+  for (const f of files) {
+    const norm = String(f || "").trim().replace(/\\/g, "/").toLowerCase();
+    if (!norm) continue;
+    const ext = path.posix.extname(norm);
+    if (UI_FILE_EXTS.has(ext)) return true;
+    if ((ext === ".js" || ext === ".mjs" || ext === ".cjs" || ext === ".ts") && /(?:^|\/)(?:web|ui|public|static|frontend|client|views|components|pages)\//.test(norm)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findRecentAuditScreenshots(workspaceRoot, sinceMs = 0, maxCount = 4) {
+  if (!workspaceRoot || typeof workspaceRoot !== "string") return [];
+  const results = [];
+  const walk = (dir, depth, insideAuditDir) => {
+    if (depth > 5) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (isBlockedSecretPath(full) || !isInsideRoot(workspaceRoot, full)) continue;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.isDirectory()) {
+        const lower = entry.name.toLowerCase();
+        if (SKIP_SCAN_DIRS.has(lower)) continue;
+        const nextInside = insideAuditDir || AUDIT_SCREENSHOT_DIRS.has(lower);
+        walk(full, depth + 1, nextInside);
+      } else if (insideAuditDir && entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (!SCREENSHOT_EXTS.has(ext)) continue;
+        try {
+          const st = fs.statSync(full);
+          if (st.mtimeMs >= sinceMs && st.size > 0 && st.size <= 5 * 1024 * 1024) {
+            const rel = path.relative(workspaceRoot, full).replace(/\\/g, "/");
+            if (rel && !rel.startsWith("..")) {
+              results.push({ rel, mtimeMs: st.mtimeMs });
+            }
+          }
+        } catch {
+          // ignore unreadable files
+        }
+      }
+    }
+  };
+  walk(workspaceRoot, 0, false);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.slice(0, Math.max(0, maxCount)).map((r) => r.rel);
+}
 
 const SPAWN_REVIEWER_TOOL_DEF = {
   type: "function",
@@ -158,7 +232,7 @@ function buildAgentSystemPrompt(
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
     "5. Batch independent tool calls in parallel within a single turn to minimize LLM round trips: group independent read-only inspections (read_file, grep_search, find_files, list_dir, read_image) together, and batch independent edit_file/write_file calls targeting different files together when their changes do not depend on each other's output. Never batch a call whose arguments depend on the output of another call in the same turn.",
-    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing target/file/page first (e.g. --only=<failed>) until it passes, combine visual flags like --screenshots into that pass instead of launching an extra pass just for screenshots, and only re-run backend test suites (e.g. go test) if backend/server code actually changed since the last green run. Run the full suite ONCE at the end after fixes stabilize. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes) and verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing target/file/page first (e.g. --only=<failed>) until it passes, combine visual flags like --screenshots into that pass instead of launching an extra pass just for screenshots, combine multiple DOM/layout probes into ONE temporary script instead of creating sequential .tmp-probe1..N scripts (and clean them up together), and NEVER re-run backend test suites (e.g. go test, go vet, pytest, cargo test) if NO backend source files changed since the last passing run. Run the full suite ONCE at the end after fixes stabilize. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes) and verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces.",
     "7. Prefer concrete action and verification over prolonged deliberation. Once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep reasoning focused and final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
@@ -915,6 +989,7 @@ export async function runDeepseekAgent({
   let nextHandoffAllowedStep = 1;
   const handoffs = [];
   const unreviewedFiles = new Set();
+  const inspectedImages = new Set();
   const deliveredReviewerNums = new Set();
   const pendingReviewerPromises = [];
   const reviewerResults = [];
@@ -1240,15 +1315,16 @@ export async function runDeepseekAgent({
           let toolRes;
           if (name === "spawn_reviewer") {
             const parsed = parseRawArgs(rawArgs);
+            const revCap = getMaxReviewersBudget(handoffs.length);
             if (effectiveReviewTier === "off") {
               toolRes = {
                 ok: false,
                 output: "Error: Layer-3 review subagents are disabled for this run (review_tier='off').",
               };
-            } else if (reviewerCounter >= MAX_REVIEWERS_PER_RUN) {
+            } else if (reviewerCounter >= revCap) {
               toolRes = {
                 ok: false,
-                output: `Error: Maximum ${MAX_REVIEWERS_PER_RUN} review subagents reached for this run. Finish remaining edits and consolidate existing reviewer findings.`,
+                output: `Error: Maximum ${revCap} review subagents reached for this run. Finish remaining edits and consolidate existing reviewer findings.`,
               };
             } else {
               const info = launchReviewerAsync({
@@ -1277,6 +1353,9 @@ export async function runDeepseekAgent({
               } else if (name === "delete_file") {
                 const rel = normalizeTrackedRelPath(parseRawArgs(rawArgs).path);
                 if (rel) unreviewedFiles.delete(rel);
+              } else if (name === "read_image") {
+                const rel = normalizeTrackedRelPath(parseRawArgs(rawArgs).path);
+                if (rel) inspectedImages.add(rel);
               }
             }
           }
@@ -1305,6 +1384,17 @@ export async function runDeepseekAgent({
         const waves = partitionToolCallsIntoWaves(toolCalls, workspaceRoot);
         const toolResults = new Array(toolCalls.length);
         for (const wave of waves) {
+          const collectAuditScreenshots = (filesList) => {
+            if (!hasUiFiles(filesList) && inspectedImages.size === 0) return [];
+            const recentDisk = findRecentAuditScreenshots(workspaceRoot, runStartMs, 4);
+            const merged = [...recentDisk];
+            for (const p of [...inspectedImages].reverse()) {
+              if (merged.length >= 4) break;
+              if (!merged.includes(p)) merged.push(p);
+            }
+            return merged.slice(0, 4);
+          };
+
           // Event-driven Auto-Pipeline: when transitioning from edits to a verification test/build command,
           // automatically launch a background Layer-3 reviewer in parallel with the shell command (0s added wait).
           if (
@@ -1313,24 +1403,27 @@ export async function runDeepseekAgent({
             effectiveReviewTier !== "off" &&
             resolvedMode !== "read_only" &&
             !reviewConsolidationDone &&
-            reviewerCounter < MAX_REVIEWERS_PER_RUN &&
+            reviewerCounter < getMaxReviewersBudget(handoffs.length) &&
             activeReviewersCount === 0 &&
             unreviewedFiles.size > 0
           ) {
             const cmdStr = parseRawArgs(wave[0].tc?.function?.arguments ?? "{}").command || "";
             if (isVerificationCommand(cmdStr)) {
               const filesToReview = [...unreviewedFiles].sort().slice(0, 12);
+              const autoScreens = collectAuditScreenshots(filesToReview);
               const info = launchReviewerAsync({
                 label: "Auto-pipeline diff audit",
                 files: filesToReview,
+                screenshots: autoScreens,
                 focus:
-                  "Audit recently created/modified files in parallel while verification tests run: check for logic bugs, regressions, unrequested CSS/layout overrides, missing route/CSP allowlists, and strict adherence to task acceptance criteria.",
+                  "Audit recently created/modified files in parallel while verification tests run: check for logic bugs, regressions, unrequested CSS/layout overrides, visual defects in any attached screenshots, missing route/CSP allowlists, and strict adherence to task acceptance criteria.",
               });
               logEvent("reviewer_auto_pipeline", {
                 run_id: runId,
                 step,
                 reviewer_num: info.num,
                 files_count: info.files.length,
+                screenshots_count: autoScreens.length,
                 trigger_cmd: shortCmd(cmdStr),
               });
             }
@@ -1471,6 +1564,8 @@ export async function runDeepseekAgent({
             const hPayload = {
               model: resolvedModel || model,
               messages: hMessages,
+              tools,
+              tool_choice: "none",
               temperature: hSampling.temperature,
               max_tokens: 4096,
               reasoning_effort: "low",
@@ -1478,22 +1573,55 @@ export async function runDeepseekAgent({
             if (hSampling.top_p !== undefined) {
               hPayload.top_p = hSampling.top_p;
             }
-            const hRes = await callFireworksChatStream({
-              baseUrl,
-              apiKey,
-              timeoutMs,
-              payload: hPayload,
-              cacheKey: activeCacheKey,
-              fallbackModel,
-            });
+            let hRes;
+            try {
+              hRes = await callFireworksChatStream({
+                baseUrl,
+                apiKey,
+                timeoutMs,
+                payload: hPayload,
+                cacheKey: activeCacheKey,
+                fallbackModel,
+              });
+            } catch (toolChoiceErr) {
+              // Graceful fallback if endpoint rejects tool_choice='none' with tools
+              const { tools: _t, tool_choice: _tc, ...plainPayload } = hPayload;
+              hRes = await callFireworksChatStream({
+                baseUrl,
+                apiKey,
+                timeoutMs,
+                payload: plainPayload,
+                cacheKey: activeCacheKey,
+                fallbackModel,
+              });
+            }
             resolvedModel = hRes.model || resolvedModel;
             if (hRes.fallbackUsed) fallbackUsed = true;
             accumulateUsage(usageTotals, hRes.usage, resolvedModel);
             updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
-            const hSanitized = sanitizeContent(
+            let hSanitized = sanitizeContent(
               hRes.message?.content,
               hRes.message?.reasoning_content
             );
+            if (!hSanitized.content.trim() && Array.isArray(hRes.message?.tool_calls) && hRes.message.tool_calls.length > 0) {
+              const { tools: _t, tool_choice: _tc, ...plainPayload } = hPayload;
+              hRes = await callFireworksChatStream({
+                baseUrl,
+                apiKey,
+                timeoutMs,
+                payload: plainPayload,
+                cacheKey: activeCacheKey,
+                fallbackModel,
+              });
+              resolvedModel = hRes.model || resolvedModel;
+              if (hRes.fallbackUsed) fallbackUsed = true;
+              accumulateUsage(usageTotals, hRes.usage, resolvedModel);
+              updateLiveUsage(runId, { usageTotals, resolvedModel, fallbackUsed });
+              hSanitized = sanitizeContent(
+                hRes.message?.content,
+                hRes.message?.reasoning_content
+              );
+            }
             const hDurationMs = Date.now() - hStartMs;
             logEvent("llm_step", {
               run_id: runId,
@@ -1665,17 +1793,27 @@ export async function runDeepseekAgent({
               ? [...new Set([...tracker.created, ...tracker.modified])].sort()
               : [];
 
-        if (fallbackFiles.length > 0 && reviewerCounter < MAX_REVIEWERS_PER_RUN) {
+        if (fallbackFiles.length > 0 && reviewerCounter < getMaxReviewersBudget(handoffs.length)) {
           const isDelta = reviewerCounter > 0;
           const auditLabel = isDelta ? "Final delta diff audit" : "Final diff audit";
+          const finalScreens =
+            hasUiFiles(fallbackFiles) || inspectedImages.size > 0
+              ? [
+                  ...findRecentAuditScreenshots(workspaceRoot, runStartMs, 4),
+                  ...[...inspectedImages].reverse(),
+                ]
+                  .filter((p, idx, arr) => arr.indexOf(p) === idx)
+                  .slice(0, 4)
+              : [];
           emitProgress(step, fmtHeader(step, isDelta ? "Running Layer-3 delta audit" : "Running Layer-3 diff audit"));
           setLiveAction(runId, isDelta ? "Running Layer-3 delta audit" : "Running Layer-3 diff audit");
           launchReviewerAsync({
             label: auditLabel,
             files: fallbackFiles.slice(0, 12),
+            screenshots: finalScreens,
             focus: isDelta
-              ? "Audit files modified since the previous background review for logic bugs, regressions, unrequested CSS/layout overrides, and adherence to acceptance criteria."
-              : "Audit all modified/created files for logic bugs, cross-file regressions, missing route/CSP allowlists, CSS layout defects, and strict adherence to task acceptance criteria.",
+              ? "Audit files modified since the previous background review for logic bugs, regressions, unrequested CSS/layout overrides, visual defects in any attached screenshots, and adherence to acceptance criteria."
+              : "Audit all modified/created files for logic bugs, cross-file regressions, missing route/CSP allowlists, CSS layout/visual defects in any attached screenshots, and strict adherence to task acceptance criteria.",
           });
         }
 
@@ -1760,6 +1898,29 @@ export async function runDeepseekAgent({
 
     // Graceful wrap-up call without tools when step budget is exhausted or stuck-loop circuit breaker fired
     if (status === "max_steps_reached" || status === "stuck_loop_stopped") {
+      if (pendingReviewerPromises.length > 0 && activeReviewersCount > 0) {
+        emitProgress(stepsUsed, fmtHeader(stepsUsed, "Awaiting active Layer-3 reviewers"));
+        setLiveAction(runId, "Awaiting active Layer-3 reviewers");
+        await Promise.race([
+          Promise.allSettled(pendingReviewerPromises),
+          new Promise((resolve) => setTimeout(resolve, REVIEWER_MAX_STEPS_AWAIT_TIMEOUT_MS)),
+        ]);
+      }
+      const lateFindings = reviewerResults
+        .filter(
+          (r) =>
+            r &&
+            r.verdict === "issues_found" &&
+            r.report &&
+            !deliveredReviewerNums.has(r.num)
+        )
+        .sort((a, b) => a.num - b.num);
+      const lateDigest =
+        lateFindings.length > 0
+          ? `\n\nNOTE — Include these unaddressed Layer-3 Reviewer findings in your handoff summary:\n${lateFindings
+              .map((r) => `### Reviewer #${r.num} (${r.effort}) — ${r.label}\n${r.report}`)
+              .join("\n\n")}`
+          : "";
       emitProgress(
         stepsUsed,
         fmtHeader(
@@ -1772,9 +1933,10 @@ export async function runDeepseekAgent({
       messages.push({
         role: "user",
         content:
-          status === "stuck_loop_stopped"
+          (status === "stuck_loop_stopped"
             ? "Execution stopped because the same tool call repeated consecutively without progress. Do NOT call any tools. Summarize clearly: what you accomplished, which files were changed/created/deleted, verification results so far, and what blocked progress."
-            : "You have reached the maximum step budget. Do NOT call any tools. Summarize clearly: what you accomplished, which files were changed/created/deleted, verification results so far, and what remains.",
+            : "You have reached the maximum step budget. Do NOT call any tools. Summarize clearly: what you accomplished, which files were changed/created/deleted, verification results so far, and what remains.") +
+          lateDigest,
       });
 
       try {

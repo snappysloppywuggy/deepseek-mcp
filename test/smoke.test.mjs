@@ -9,6 +9,9 @@ import { fileURLToPath } from "node:url";
 import {
   buildHandoffContinuationPrompt,
   DEFAULT_CONTEXT_HANDOFF_TOKENS,
+  findRecentAuditScreenshots,
+  getMaxReviewersBudget,
+  hasUiFiles,
   isVerificationCommand,
   partitionToolCallsIntoWaves,
   shouldTriggerContextHandoff,
@@ -426,7 +429,37 @@ test("live-state.mjs recordLiveHandoff redacts secrets and preserves handoff met
   assert.match(snap.run.steps[0].handoff.brief, /REDACTED_FIREWORKS_KEY/);
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.0 + cached UI", async () => {
+test("agent.mjs v2.10.1 dynamic reviewer budget, UI file detector, and recent audit screenshot discovery", () => {
+  assert.equal(getMaxReviewersBudget(0), 3);
+  assert.equal(getMaxReviewersBudget(1), 4);
+  assert.equal(getMaxReviewersBudget(2), 5);
+  assert.equal(getMaxReviewersBudget(9), 5);
+
+  assert.equal(hasUiFiles(["web/calendar.css"]), true);
+  assert.equal(hasUiFiles(["website/app/web/staff.js"]), true);
+  assert.equal(hasUiFiles(["cmd/server/main.go", "internal/auth.go"]), false);
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), "fw-mcp-shot-"));
+  try {
+    const auditDir = path.join(tmpWs, "web", ".tmp-ui-audit");
+    fs.mkdirSync(auditDir, { recursive: true });
+    const oldShot = path.join(auditDir, "old.png");
+    const newShot = path.join(auditDir, "desktop-1440.png");
+    const ignoredNonAudit = path.join(tmpWs, "web", "logo.png");
+    fs.writeFileSync(oldShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1]));
+    fs.writeFileSync(newShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 2]));
+    fs.writeFileSync(ignoredNonAudit, Buffer.from([0x89, 0x50, 0x4e, 0x47, 3]));
+    const pastSec = (Date.now() - 60000) / 1000;
+    fs.utimesSync(oldShot, pastSec, pastSec);
+
+    const found = findRecentAuditScreenshots(tmpWs, Date.now() - 10000, 4);
+    assert.deepEqual(found, ["web/.tmp-ui-audit/desktop-1440.png"]);
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.1 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -460,7 +493,7 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.10.0");
+  assert.equal(msgs[0].result.serverInfo.version, "2.10.1");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);
