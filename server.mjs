@@ -76,7 +76,7 @@ const FALLBACK_MODEL =
     : "accounts/fireworks/models/deepseek-v4p1-flash-1214";
 
 const VALID_REASONING_EFFORTS = new Set(["none", "low", "medium", "high", "xhigh", "max"]);
-const VALID_REVIEW_TIERS = new Set(["spot", "curve", "off"]);
+const VALID_REVIEW_TIERS = new Set(["curve", "spot", "off"]);
 const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
 
 const rawReasoningEffort = (process.env.FIREWORKS_REASONING_EFFORT || "high").trim().toLowerCase();
@@ -84,8 +84,8 @@ const DEFAULT_REASONING_EFFORT = VALID_REASONING_EFFORTS.has(rawReasoningEffort)
   ? rawReasoningEffort
   : "high";
 
-const rawReviewTier = (process.env.FIREWORKS_REVIEW_TIER || "spot").trim().toLowerCase();
-const DEFAULT_REVIEW_TIER = VALID_REVIEW_TIERS.has(rawReviewTier) ? rawReviewTier : "spot";
+const rawReviewTier = (process.env.FIREWORKS_REVIEW_TIER || "curve").trim().toLowerCase();
+const DEFAULT_REVIEW_TIER = VALID_REVIEW_TIERS.has(rawReviewTier) ? rawReviewTier : "curve";
 
 const rawReviewerEffort = (process.env.FIREWORKS_REVIEWER_EFFORT || "max").trim().toLowerCase();
 const DEFAULT_REVIEWER_EFFORT = VALID_REVIEWER_EFFORTS.has(rawReviewerEffort)
@@ -213,8 +213,8 @@ const TOOLS = [
         },
         review_tier: {
           type: "string",
-          enum: ["spot", "curve", "off"],
-          description: `3-Layer Looped Review mode (default: '${DEFAULT_REVIEW_TIER}' in full/edit mode; auto-off in read_only). 'spot' = Executor high + async Layer-3 Review Subagents; 'curve' = Executor low + async Layer-3 Review Subagents; 'off' = disable Layer-3 reviewers.`,
+          enum: ["curve", "spot", "off"],
+          description: `3-Layer Looped Review mode (default: '${DEFAULT_REVIEW_TIER}' in full/edit mode; auto-off in read_only). 'curve' = stepped/asymmetric effort between Executor and Layer-3 Reviewers (e.g. high->max, or low->max); 'spot' = matched/equal reasoning effort across Executor and Layer-3 Reviewers (e.g. high->high, max->max); 'off' = disable Layer-3 reviewers.`,
         },
         reviewer_effort: {
           type: "string",
@@ -956,7 +956,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.10.4",
+            version: "2.11.0",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,

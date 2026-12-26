@@ -102,6 +102,38 @@ const UI_FILE_EXTS = new Set([
 ]);
 const SKIP_SCAN_DIRS = new Set([".git", "node_modules", "dist", "build", ".next", "vendor", "target"]);
 const VALID_REVIEWER_EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+const VALID_REVIEW_TIERS = new Set(["curve", "spot", "off"]);
+
+export function resolveReviewTierConfig({
+  mode = "full",
+  reviewTier = "curve",
+  reasoningEffort = "high",
+  reviewerEffort = "max",
+} = {}) {
+  const rawTier = typeof reviewTier === "string" ? reviewTier.trim().toLowerCase() : "curve";
+  const effectiveReviewTier =
+    mode === "read_only"
+      ? "off"
+      : VALID_REVIEW_TIERS.has(rawTier)
+        ? rawTier
+        : "curve";
+  const effectiveExecutorEffort = reasoningEffort || "high";
+  const rawRev = typeof reviewerEffort === "string" ? reviewerEffort.trim().toLowerCase() : "max";
+  const fallbackRev = VALID_REVIEWER_EFFORTS.has(rawRev) ? rawRev : "max";
+  // 'spot' = matched/equal reasoning effort across Executor and Reviewer;
+  // 'curve' = stepped/asymmetric effort (e.g. Executor high -> Reviewer max, or low -> high/max).
+  const effectiveReviewerEffort =
+    effectiveReviewTier === "spot"
+      ? VALID_REVIEWER_EFFORTS.has(effectiveExecutorEffort)
+        ? effectiveExecutorEffort
+        : "high"
+      : fallbackRev;
+  return {
+    effectiveReviewTier,
+    effectiveExecutorEffort,
+    effectiveReviewerEffort,
+  };
+}
 
 export function getMaxReviewersBudget(handoffsCount = 0) {
   const bonus = Math.max(0, Math.min(MAX_REVIEWER_HANDOFF_BONUS, Number.isFinite(handoffsCount) ? handoffsCount : 0));
@@ -255,7 +287,7 @@ function buildAgentSystemPrompt(
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
     "5. Batch independent tool calls in parallel within a single turn to minimize LLM round trips: group independent read-only inspections (read_file, grep_search, find_files, list_dir, read_image) together, and batch independent edit_file/write_file calls targeting different files together when their changes do not depend on each other's output. Never batch a call whose arguments depend on the output of another call in the same turn.",
-    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing test/target first until it passes, combine related flags or multiple temporary verification probes into ONE script instead of creating sequential temp probe scripts across turns (and clean up temporary scripts together), and NEVER re-run unaffected test suites (e.g. backend/core tests when only unrelated assets or other modules changed since the last passing run). Run the full verification suite ONCE after fixes stabilize; if a tiny follow-up tweak only touches 1-2 files/targets after an already-green full sweep, re-verify ONLY those affected targets instead of repeating the entire multi-minute full suite 2-3 times. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits or leftover debug files) and verify cross-file callers, imports, build manifests, and registration/config entries whenever adding new files or changing interfaces.",
+    "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. Scope slow verification runs intelligently: during debugging/iteration, re-run ONLY the failing test/target first until it passes, combine related flags or multiple temporary verification probes into ONE script with a short internal timeout (15-30s) and guaranteed process/browser cleanup so custom probe scripts never hang to the 180s shell timeout (for legitimate 1-3 min test suites, pass timeout_ms up to 180000 directly instead of detaching and polling with repeated Start-Sleep calls), and NEVER re-run unaffected test suites (e.g. backend/core tests when only unrelated assets or other modules changed since the last passing run). Run the full verification suite ONCE after fixes stabilize; if a tiny follow-up tweak only touches 1-2 files/targets after an already-green full sweep, re-verify ONLY those affected targets instead of repeating the entire multi-minute full suite 2-3 times. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits or leftover debug files) and verify cross-file callers, imports, build manifests, and registration/config entries whenever adding new files or changing interfaces.",
     "7. On Step 1 of a multi-step task, briefly map out your execution plan, target modules, and key constraints from the Orchestrator's prompt in your reasoning before launching your initial parallel read wave. On subsequent steps, prefer concrete action and verification over prolonged deliberation—once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
     "9. When done, hand back a clear, concise factual report to the Orchestrator covering: what you did, exact files modified/created/deleted, verification results (if applicable), and any remaining caveats, blockers, or re-plan triggers.",
@@ -848,7 +880,7 @@ export async function runDeepseekAgent({
   imageDetail = null,
   workspaceDir,
   mode = "full",
-  reviewTier = "spot",
+  reviewTier = "curve",
   reviewerEffort = "max",
   reviewerInstructions = null,
   sessionId = null,
@@ -868,21 +900,16 @@ export async function runDeepseekAgent({
 
   const validModes = new Set(["full", "edit", "read_only"]);
   const resolvedMode = validModes.has(mode) ? mode : "full";
-  const validReviewTiers = new Set(["spot", "curve", "off"]);
-  const rawTier = typeof reviewTier === "string" ? reviewTier.trim().toLowerCase() : "spot";
-  const effectiveReviewTier =
-    resolvedMode === "read_only"
-      ? "off"
-      : validReviewTiers.has(rawTier)
-        ? rawTier
-        : "spot";
-  const effectiveExecutorEffort =
-    effectiveReviewTier === "curve" ? "low" : reasoningEffort;
-  const rawReviewerEffort =
-    typeof reviewerEffort === "string" ? reviewerEffort.trim().toLowerCase() : "max";
-  const effectiveReviewerEffort = VALID_REVIEWER_EFFORTS.has(rawReviewerEffort)
-    ? rawReviewerEffort
-    : "max";
+  const {
+    effectiveReviewTier,
+    effectiveExecutorEffort,
+    effectiveReviewerEffort,
+  } = resolveReviewTierConfig({
+    mode: resolvedMode,
+    reviewTier,
+    reasoningEffort,
+    reviewerEffort,
+  });
   const reviewerAwaitTimeoutMs =
     effectiveReviewerEffort === "max" || effectiveReviewerEffort === "xhigh"
       ? REVIEWER_DEEP_AWAIT_TIMEOUT_MS

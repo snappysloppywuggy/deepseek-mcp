@@ -15,20 +15,35 @@ import {
   buildMultimodalUserContent,
   executeWorkspaceTool,
   getToolDefinitions,
+  isBlockedSecretPath,
+  isInsideRoot,
   redactCommandSecrets,
+  resolveSafePath,
 } from "./tools.mjs";
 
 const REVIEWER_MAX_STEPS = 10;
 export const REVIEWER_DIFF_CAP = 36000;
 const REVIEWER_NEW_FILE_CAP = 10000;
 
-function captureScopedDiff(workspaceRoot, files = []) {
-  const relFiles = Array.isArray(files)
-    ? files
-        .map((f) => String(f || "").trim().replace(/\\/g, "/"))
-        .filter((f) => f && !f.startsWith("..") && !path.isAbsolute(f))
-        .slice(0, 12)
-    : [];
+export function captureScopedDiff(workspaceRoot, files = []) {
+  const safeFiles = [];
+  if (Array.isArray(files)) {
+    for (const raw of files) {
+      if (safeFiles.length >= 12) break;
+      const cleaned = String(raw || "").trim();
+      if (!cleaned) continue;
+      try {
+        const resolved = resolveSafePath(workspaceRoot, cleaned, { mustExist: false });
+        if (isBlockedSecretPath(resolved) || !isInsideRoot(workspaceRoot, resolved)) continue;
+        const rel = path.relative(workspaceRoot, resolved).replace(/\\/g, "/");
+        if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) continue;
+        safeFiles.push({ rel, abs: resolved });
+      } catch {
+        // reject traversal, symlink escape, or blocked paths
+      }
+    }
+  }
+  const relFiles = safeFiles.map((f) => f.rel);
 
   let diffText = "";
   try {
@@ -45,23 +60,23 @@ function captureScopedDiff(workspaceRoot, files = []) {
     diffText = "";
   }
 
-  // Also include untracked / newly created files from `relFiles` that don't show up in `git diff`
+  // Also include untracked / newly created files from `safeFiles` that don't show up in `git diff`
   const extraParts = [];
-  for (const rel of relFiles) {
+  for (const { rel, abs } of safeFiles) {
     if (diffText.includes(`b/${rel}`)) continue;
-    const abs = path.resolve(workspaceRoot, rel);
-    if (!abs.startsWith(workspaceRoot)) continue;
     try {
-      const st = fs.statSync(abs);
+      const real = fs.realpathSync(abs);
+      if (isBlockedSecretPath(real) || !isInsideRoot(workspaceRoot, real)) continue;
+      const st = fs.statSync(real);
       if (!st.isFile() || st.size > 200000) continue;
-      const content = fs.readFileSync(abs, "utf8");
+      const content = fs.readFileSync(real, "utf8");
       const trimmed =
         content.length > REVIEWER_NEW_FILE_CAP
           ? `${content.slice(0, REVIEWER_NEW_FILE_CAP)}\n...(truncated)...`
           : content;
       extraParts.push(`--- NEW / UNTRACKED FILE: ${rel} ---\n${trimmed}`);
     } catch {
-      // ignore missing/unreadable
+      // ignore missing/unreadable/escaping symlinks
     }
   }
 
@@ -71,6 +86,27 @@ function captureScopedDiff(workspaceRoot, files = []) {
     return `${redacted.slice(0, REVIEWER_DIFF_CAP)}\n...(diff truncated at ${REVIEWER_DIFF_CAP} chars; use read_file for remaining lines)...`;
   }
   return redacted;
+}
+
+export function resolveSafeReviewerScreenshots(workspaceRoot, screenshots = []) {
+  if (!Array.isArray(screenshots) || screenshots.length === 0) return [];
+  const out = [];
+  for (const raw of screenshots.slice(0, 4)) {
+    const s = String(raw || "").trim();
+    if (!s) continue;
+    if (/^https?:\/\//i.test(s) || s.startsWith("data:image/")) {
+      out.push(s);
+      continue;
+    }
+    try {
+      const safeAbs = resolveSafePath(workspaceRoot, s, { mustExist: true });
+      if (isBlockedSecretPath(safeAbs) || !isInsideRoot(workspaceRoot, safeAbs)) continue;
+      out.push(safeAbs);
+    } catch {
+      // reject missing or out-of-workspace paths / symlinks
+    }
+  }
+  return out;
 }
 
 export function buildEffortDisciplineRules(effort = "max") {
@@ -239,15 +275,7 @@ export async function runReviewSubagent({
 
   let userContent = promptParts.join("\n\n");
   if (Array.isArray(screenshots) && screenshots.length > 0) {
-    const resolvedImages = screenshots
-      .slice(0, 4)
-      .map((p) => {
-        const s = String(p || "").trim();
-        if (!s) return "";
-        if (/^https?:\/\//i.test(s) || s.startsWith("data:image/")) return s;
-        return path.isAbsolute(s) ? s : path.resolve(workspaceRoot, s);
-      })
-      .filter((p) => p && (!path.isAbsolute(p) || p.startsWith(workspaceRoot)));
+    const resolvedImages = resolveSafeReviewerScreenshots(workspaceRoot, screenshots);
     if (resolvedImages.length > 0) {
       try {
         const mm = buildMultimodalUserContent(userContent, resolvedImages, {

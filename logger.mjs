@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { redactCommandSecrets } from "./tools.mjs";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const LOG_DIR = process.env.FIREWORKS_LOG_DIR || path.join(MODULE_DIR, "logs");
@@ -31,7 +32,7 @@ export function redactText(input, maxLen = 400) {
   if (typeof input !== "string") {
     return input;
   }
-  let s = input
+  let s = redactCommandSecrets(input)
     .replace(/\bfw_[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_KEY]")
     .replace(/\bBearer\s+[A-Za-z0-9._-]{8,}\b/gi, "Bearer [REDACTED]")
     .replace(/data:image\/[a-zA-Z+.-]+;base64,[A-Za-z0-9+/=]+/g, "[REDACTED_IMAGE_DATA_URI]");

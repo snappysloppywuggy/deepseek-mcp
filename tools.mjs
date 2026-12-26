@@ -1468,6 +1468,41 @@ export function redactCommandSecrets(text) {
     .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
 }
 
+const SCRUBBED_CHILD_ENV_KEYS = new Set([
+  "FIREWORKS_API_KEY",
+  "OPENAI_API_KEY",
+  "ANTHROPIC_API_KEY",
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "DEEPSEEK_API_KEY",
+  "OPENROUTER_API_KEY",
+  "AZURE_OPENAI_API_KEY",
+  "MISTRAL_API_KEY",
+  "GROQ_API_KEY",
+  "AWS_SECRET_ACCESS_KEY",
+  "AWS_SESSION_TOKEN",
+  "STRIPE_SECRET_KEY",
+  "NPM_TOKEN",
+  "VERCEL_TOKEN",
+  "CLOUDFLARE_API_TOKEN",
+  "SUPABASE_SERVICE_ROLE_KEY",
+]);
+
+const SCRUBBED_CHILD_ENV_RE =
+  /^(?:FIREWORKS|OPENAI|ANTHROPIC|GEMINI|DEEPSEEK|OPENROUTER|STRIPE|SUPABASE|CLOUDFLARE|VERCEL|AWS_SECRET|AWS_SESSION)_/i;
+
+export function buildSafeChildEnv(baseEnv = process.env) {
+  const childEnv = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    const upper = k.toUpperCase();
+    if (SCRUBBED_CHILD_ENV_KEYS.has(upper) || SCRUBBED_CHILD_ENV_RE.test(upper)) {
+      continue;
+    }
+    childEnv[k] = v;
+  }
+  return childEnv;
+}
+
 export function detectRedundantShellReadCommand(command) {
   const raw = String(command || "").trim();
   if (!raw) return null;
@@ -1542,8 +1577,7 @@ async function toolRunCommand(args, ctx) {
     let timedOut = false;
     let settled = false;
 
-    const childEnv = { ...process.env };
-    delete childEnv.FIREWORKS_API_KEY;
+    const childEnv = buildSafeChildEnv(process.env);
 
     const child = spawn(shellExe, shellArgs, {
       cwd: cwdPath,

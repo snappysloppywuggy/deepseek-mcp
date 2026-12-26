@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.10.4" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.11.0" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -1031,13 +1031,14 @@ function render() {
   const toolCount = countAllTools(run);
   const changedCount = countChangedFiles(run);
   const u = run.usage || {};
-  const revEff = run.reviewerEffort || "max";
+  const execEff = run.reasoningEffort || "high";
+  const revEff = run.reviewerEffort || (run.reviewTier === "spot" ? execEff : "max");
   const tierLabel =
-    run.reviewTier === "spot"
-      ? `spot (${run.reasoningEffort || "high"}→${revEff})`
-      : run.reviewTier === "curve"
-        ? `curve (low→${revEff})`
-        : run.reasoningEffort || "high";
+    run.reviewTier === "curve"
+      ? `curve (${execEff}→${revEff})`
+      : run.reviewTier === "spot"
+        ? `spot (${execEff}→${revEff})`
+        : execEff;
   const statsParts = [
     shortModel(run.model) + (run.fallbackUsed ? " (fb)" : ""),
     tierLabel,

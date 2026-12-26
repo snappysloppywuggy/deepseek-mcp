@@ -14,9 +14,11 @@ import {
   hasUiFiles,
   isVerificationCommand,
   partitionToolCallsIntoWaves,
+  resolveReviewTierConfig,
   shouldTriggerContextHandoff,
 } from "../agent.mjs";
 import {
+  callFireworksChatStream,
   cleanThoughtTldr,
   detectRepetitionLoop,
   formatElapsedSeconds,
@@ -24,16 +26,27 @@ import {
 } from "../fireworks.mjs";
 import {
   appendLiveDelta,
+  capHeadClean,
   finishLiveRun,
   getLiveRunSnapshot,
   markLiveStepDone,
   recordLiveHandoff,
   startLiveRun,
   startLiveStep,
+  STEP_THINKING_SUMMARY_CAP,
   upsertLiveReviewer,
 } from "../live-state.mjs";
-import { buildEffortDisciplineRules, parseReviewerVerdict, REVIEWER_DIFF_CAP } from "../reviewer.mjs";
+import { redactText } from "../logger.mjs";
 import {
+  buildEffortDisciplineRules,
+  captureScopedDiff,
+  parseReviewerVerdict,
+  resolveSafeReviewerScreenshots,
+  REVIEWER_DIFF_CAP,
+} from "../reviewer.mjs";
+import { getChatHistory, resetChatSession, saveChatTurn } from "../sessions.mjs";
+import {
+  buildSafeChildEnv,
   detectRedundantShellReadCommand,
   executeWorkspaceTool,
   isBlockedSecretPath,
@@ -487,7 +500,206 @@ test("tools.mjs v2.10.3 blocks pure shell file-read/search commands at 0ms while
   assert.equal(REVIEWER_DIFF_CAP, 36000);
 });
 
-test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10.4 + cached UI", async () => {
+test("v2.11.0 curve vs spot review tier semantics & word-safe thought summary cap", () => {
+  // Default curve = stepped/asymmetric effort (high -> max, or low -> max)
+  assert.deepEqual(
+    resolveReviewTierConfig({ mode: "full", reviewTier: "curve", reasoningEffort: "high", reviewerEffort: "max" }),
+    { effectiveReviewTier: "curve", effectiveExecutorEffort: "high", effectiveReviewerEffort: "max" }
+  );
+  assert.deepEqual(
+    resolveReviewTierConfig({ mode: "full", reviewTier: "curve", reasoningEffort: "low", reviewerEffort: "max" }),
+    { effectiveReviewTier: "curve", effectiveExecutorEffort: "low", effectiveReviewerEffort: "max" }
+  );
+  // Spot = matched/equal reasoning effort across Executor and Reviewer
+  assert.deepEqual(
+    resolveReviewTierConfig({ mode: "full", reviewTier: "spot", reasoningEffort: "high", reviewerEffort: "max" }),
+    { effectiveReviewTier: "spot", effectiveExecutorEffort: "high", effectiveReviewerEffort: "high" }
+  );
+  assert.deepEqual(
+    resolveReviewTierConfig({ mode: "full", reviewTier: "spot", reasoningEffort: "max", reviewerEffort: "low" }),
+    { effectiveReviewTier: "spot", effectiveExecutorEffort: "max", effectiveReviewerEffort: "max" }
+  );
+  assert.equal(resolveReviewTierConfig({ mode: "read_only", reviewTier: "curve" }).effectiveReviewTier, "off");
+
+  assert.equal(STEP_THINKING_SUMMARY_CAP, 2200);
+  const sample = "First sentence finishes cleanly here. Second sentence has supercalifragilistic long tail words that exceed the cap.";
+  const capped = capHeadClean(sample, 70);
+  assert.equal(capped.includes("supercal"), false);
+  assert.equal(capped.endsWith("…") || capped.endsWith("."), true);
+});
+
+test("v2.11.0 security: reviewer path-jail blocks traversal & sibling-prefix bypass, unified redaction & multi-env scrub", () => {
+  const baseTmp = fs.mkdtempSync(path.join(os.tmpdir(), "fw-mcp-sec-"));
+  const wsDir = path.join(baseTmp, "proj");
+  const siblingDir = path.join(baseTmp, "proj-secret");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.mkdirSync(siblingDir, { recursive: true });
+  try {
+    const insideFile = path.join(wsDir, "ok.js");
+    const siblingSecret = path.join(siblingDir, "leak.txt");
+    const siblingShot = path.join(siblingDir, "shot.png");
+    const insideShot = path.join(wsDir, "ok.png");
+    fs.writeFileSync(insideFile, "export const ok = 1;\n");
+    fs.writeFileSync(siblingSecret, "TOP_SECRET_SIBLING_DATA\n");
+    fs.writeFileSync(siblingShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 1]));
+    fs.writeFileSync(insideShot, Buffer.from([0x89, 0x50, 0x4e, 0x47, 2]));
+
+    const realWs = fs.realpathSync(wsDir);
+    const diff = captureScopedDiff(realWs, ["ok.js", "sub/../../proj-secret/leak.txt", siblingSecret]);
+    assert.match(diff, /export const ok = 1/);
+    assert.doesNotMatch(diff, /TOP_SECRET_SIBLING_DATA/);
+
+    const shots = resolveSafeReviewerScreenshots(realWs, ["ok.png", siblingShot, "../proj-secret/shot.png"]);
+    assert.equal(shots.length, 1);
+    assert.equal(path.basename(shots[0]), "ok.png");
+
+    // Unified secret redaction across logger.mjs & sessions.mjs
+    const leaky =
+      "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n-----END RSA PRIVATE KEY-----\n" +
+      "sk-1234567890abcdefghij1234 ghp_1234567890abcdefghij1234 AKIAIOSFODNN7EXAMPLE " +
+      "fw_abcdefgh12345678 Bearer tok_abcdef1234567890 data:image/png;base64,iVBORw0KGgo=";
+    const red = redactText(leaky, 0);
+    assert.doesNotMatch(red, /MIIE|sk-1234567890|ghp_1234567890|AKIAIOSFODNN7EXAMPLE|fw_abcdefgh12345678|tok_abcdef|iVBORw0KGgo/);
+    assert.match(red, /REDACTED_PRIVATE_KEY/);
+    assert.match(red, /REDACTED_API_KEY/);
+    assert.match(red, /REDACTED_GH_TOKEN/);
+    assert.match(red, /REDACTED_AWS_KEY/);
+    assert.match(red, /REDACTED_IMAGE_DATA_URI/);
+
+    const sessFile = path.join(baseTmp, "sessions-test.json");
+    const prevSessEnv = process.env.FIREWORKS_SESSIONS_FILE;
+    process.env.FIREWORKS_SESSIONS_FILE = sessFile;
+    try {
+      saveChatTurn("sec-sess-1", leaky, "ok reply");
+      const savedRaw = fs.readFileSync(sessFile, "utf8");
+      assert.doesNotMatch(savedRaw, /sk-1234567890|ghp_1234567890|AKIAIOSFODNN7EXAMPLE|MIIE/);
+      assert.ok(getChatHistory("sec-sess-1").length >= 2);
+      resetChatSession("sec-sess-1");
+    } finally {
+      if (prevSessEnv === undefined) delete process.env.FIREWORKS_SESSIONS_FILE;
+      else process.env.FIREWORKS_SESSIONS_FILE = prevSessEnv;
+    }
+
+    // Multi-secret env scrubbing in buildSafeChildEnv
+    const safeEnv = buildSafeChildEnv({
+      PATH: "/usr/bin",
+      FIREWORKS_API_KEY: "fw_x",
+      OPENAI_API_KEY: "sk-x",
+      ANTHROPIC_API_KEY: "sk-ant-x",
+      AWS_SECRET_ACCESS_KEY: "aws-x",
+      STRIPE_SECRET_KEY: "sk_live_x",
+      NPM_TOKEN: "npm_x",
+      CUSTOM_SAFE_VAR: "keep-me",
+    });
+    assert.equal(safeEnv.PATH, "/usr/bin");
+    assert.equal(safeEnv.CUSTOM_SAFE_VAR, "keep-me");
+    assert.equal(safeEnv.FIREWORKS_API_KEY, undefined);
+    assert.equal(safeEnv.OPENAI_API_KEY, undefined);
+    assert.equal(safeEnv.ANTHROPIC_API_KEY, undefined);
+    assert.equal(safeEnv.AWS_SECRET_ACCESS_KEY, undefined);
+    assert.equal(safeEnv.STRIPE_SECRET_KEY, undefined);
+    assert.equal(safeEnv.NPM_TOKEN, undefined);
+  } finally {
+    fs.rmSync(baseTmp, { recursive: true, force: true });
+  }
+});
+
+test("v2.11.0 mocked SSE integration: HTTP 429 triggers fallbackModel and parses reasoning + content + usage", async () => {
+  let calls = 0;
+  const mockFetch = async (_url, init) => {
+    calls += 1;
+    const body = JSON.parse(init.body);
+    if (body.model === "primary-router") {
+      return new Response("rate limited", { status: 429, statusText: "Too Many Requests" });
+    }
+    const sse = [
+      'data: {"model":"fallback-std","choices":[{"delta":{"reasoning_content":"Step check "}}]}\n\n',
+      'data: {"model":"fallback-std","choices":[{"delta":{"content":"All fixed."},"finish_reason":"stop"}]}\n\n',
+      'data: {"model":"fallback-std","choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":900}}}\n\n',
+      "data: [DONE]\n\n",
+    ].join("");
+    return new Response(sse, {
+      status: 200,
+      headers: { "content-type": "text/event-stream" },
+    });
+  };
+
+  const res = await callFireworksChatStream({
+    baseUrl: "https://mock.fireworks.local/v1",
+    apiKey: "fw_mockkey1234567890",
+    timeoutMs: 10000,
+    payload: { model: "primary-router", messages: [{ role: "user", content: "hi" }] },
+    fallbackModel: "fallback-std",
+    fetchImpl: mockFetch,
+  });
+  assert.equal(res.fallbackUsed, true);
+  assert.equal(res.model, "fallback-std");
+  assert.equal(res.message.reasoning_content, "Step check ");
+  assert.equal(res.message.content, "All fixed.");
+  assert.equal(res.usage.prompt_tokens, 1200);
+  assert.ok(calls >= 2);
+});
+
+test("v2.11.0 hooks CLI smoke: deepseek-gate-hook bypass allows edit and context-alert-hook fires once at 150K", async () => {
+  const runHook = (scriptName, inputObj) =>
+    new Promise((resolve, reject) => {
+      const proc = spawn(process.execPath, [path.join(REPO_ROOT, scriptName)], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let out = "";
+      proc.stdout.on("data", (d) => {
+        out += d.toString();
+      });
+      proc.on("error", reject);
+      proc.on("close", () => {
+        try {
+          resolve(JSON.parse(out.trim() || "{}"));
+        } catch (err) {
+          reject(new Error(`Invalid JSON from ${scriptName}: ${out}`));
+        }
+      });
+      proc.stdin.write(JSON.stringify(inputObj));
+      proc.stdin.end();
+    });
+
+  // 1. Bypass phrase allows native edit_file
+  const gateRes = await runHook("deepseek-gate-hook.mjs", {
+    toolCall: { name: "edit_file", args: { Path: path.join(REPO_ROOT, "agent.mjs") } },
+    workspacePaths: [REPO_ROOT],
+    lastUserInput: "run natively please",
+  });
+  assert.equal(gateRes.decision, "allow");
+
+  // 2. Context-alert-hook warns once at 150K and stays silent on repeat invocation
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "fw-mcp-hook-"));
+  try {
+    const convId = "test-conv-alert";
+    const transcriptFile = path.join(tmpDir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcriptFile,
+      JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 60000, cache_read_tokens: 100000 }) + "\n"
+    );
+    const first = await runHook("context-alert-hook.mjs", {
+      invocationNum: 0,
+      conversationId: convId,
+      transcriptPath: transcriptFile,
+      artifactDirectoryPath: tmpDir,
+    });
+    const alertMd = first?.injectSteps?.[0]?.systemMessage?.metadata?.user_markdown || "";
+    assert.match(alertMd, /160K|compact/i);
+    const second = await runHook("context-alert-hook.mjs", {
+      invocationNum: 0,
+      conversationId: convId,
+      transcriptPath: transcriptFile,
+      artifactDirectoryPath: tmpDir,
+    });
+    assert.equal(second?.injectSteps, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.11.0 + cached UI", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -521,10 +733,10 @@ test("MCP stdio JSON-RPC initialize, tools/list, and resources/read expose v2.10
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.10.4");
+  assert.equal(msgs[0].result.serverInfo.version, "2.11.0");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
-  assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);
+  assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["curve", "spot", "off"]);
   assert.deepEqual(ds.inputSchema.properties.reviewer_effort.enum, [
     "low",
     "medium",

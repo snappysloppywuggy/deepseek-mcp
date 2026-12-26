@@ -4,7 +4,7 @@ const MAX_RUNS = 40;
 const LIVE_REASONING_CAP = 16000;
 const LIVE_CONTENT_CAP = 32000;
 const STEP_THINKING_CAP = 8000;
-const STEP_THINKING_SUMMARY_CAP = 1400;
+export const STEP_THINKING_SUMMARY_CAP = 2200;
 const TOOL_OUTPUT_CAP = 600;
 const FINAL_TEXT_CAP = 48000;
 const STRICT_ENDED_GRACE_MS = 15000;
@@ -63,6 +63,29 @@ function capTail(str, maxChars) {
 function capHead(str, maxChars) {
   if (str.length <= maxChars) return str;
   return str.slice(0, maxChars) + "\n…(truncated)…";
+}
+
+export function capHeadClean(str, maxChars) {
+  const s = typeof str === "string" ? str : "";
+  if (s.length <= maxChars) return s;
+  const slice = s.slice(0, maxChars);
+  // Prefer ending on a sentence boundary within the last 25% of the budget
+  const minSentenceIdx = Math.floor(maxChars * 0.72);
+  let cut = -1;
+  for (let i = slice.length - 1; i >= minSentenceIdx; i -= 1) {
+    const ch = slice[i];
+    if ((ch === "." || ch === "!" || ch === "?") && (i + 1 >= slice.length || /\s/.test(slice[i + 1]))) {
+      cut = i + 1;
+      break;
+    }
+  }
+  if (cut > 0) {
+    return slice.slice(0, cut).trimEnd();
+  }
+  // Otherwise break cleanly at the last whitespace boundary (never mid-word)
+  const lastSpace = slice.search(/\s+\S*$/);
+  const wordCut = lastSpace > Math.floor(maxChars * 0.6) ? slice.slice(0, lastSpace).trimEnd() : slice.trimEnd();
+  return `${wordCut}…`;
 }
 
 function pruneRuns() {
@@ -323,7 +346,7 @@ export function setLiveStepThinkingSummary(runId, stepNum, summary) {
   const step = run.steps.find((s) => s.step === stepNum);
   if (!step) return;
   if (typeof summary === "string" && summary.trim().length > 0) {
-    step.thinkingSummary = capHead(redactCommandSecrets(summary.trim()), STEP_THINKING_SUMMARY_CAP);
+    step.thinkingSummary = capHeadClean(redactCommandSecrets(summary.trim()), STEP_THINKING_SUMMARY_CAP);
     run.seq += 1;
   }
 }
@@ -346,7 +369,7 @@ export function markLiveStepDone(runId, stepNum, { content, reasoning, thinkingS
     step.thinking = capTail(redactCommandSecrets(reasoning), STEP_THINKING_CAP);
   }
   if (typeof thinkingSummary === "string" && thinkingSummary.trim().length > 0) {
-    step.thinkingSummary = capHead(redactCommandSecrets(thinkingSummary.trim()), STEP_THINKING_SUMMARY_CAP);
+    step.thinkingSummary = capHeadClean(redactCommandSecrets(thinkingSummary.trim()), STEP_THINKING_SUMMARY_CAP);
   }
   run.seq += 1;
 }
