@@ -224,7 +224,7 @@ test("live-state.mjs redacts secrets during live streaming and preserves reviewe
   assert.doesNotMatch(snap.run.steps[0].thinking, /fw_abcdef1234567890abcd/);
 });
 
-test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.3 + review_tier + reviewer_effort", async () => {
+test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.4 + review_tier + default reviewer_effort=max", async () => {
   const proc = spawn(process.execPath, [path.join(REPO_ROOT, "server.mjs")], {
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -250,7 +250,7 @@ test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.3 + review_tier + r
     .trim()
     .split(/\r?\n/)
     .map((l) => JSON.parse(l));
-  assert.equal(msgs[0].result.serverInfo.version, "2.9.3");
+  assert.equal(msgs[0].result.serverInfo.version, "2.9.4");
   const ds = msgs[1].result.tools.find((t) => t.name === "Deepseek_MCP");
   assert.ok(ds);
   assert.deepEqual(ds.inputSchema.properties.review_tier.enum, ["spot", "curve", "off"]);
@@ -261,5 +261,6 @@ test("MCP stdio JSON-RPC initialize & tools/list expose v2.9.3 + review_tier + r
     "xhigh",
     "max",
   ]);
+  assert.match(ds.inputSchema.properties.reviewer_effort.description, /default: 'max'/i);
   assert.ok(ds.inputSchema.properties.reviewer_instructions);
 });

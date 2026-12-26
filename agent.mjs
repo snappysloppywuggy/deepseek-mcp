@@ -110,7 +110,7 @@ function buildAgentSystemPrompt(
   maxSteps,
   extraSystemPrompt,
   reviewTier = "off",
-  reviewerEffort = "high"
+  reviewerEffort = "max"
 ) {
   const osNote =
     process.platform === "win32"
@@ -473,7 +473,7 @@ function formatRunSummary({
   workspaceRoot,
   mode,
   reviewTier,
-  reviewerEffort = "high",
+  reviewerEffort = "max",
   reviewerResults = [],
   stepsUsed,
   maxSteps,
@@ -571,7 +571,7 @@ export async function runDeepseekAgent({
   workspaceDir,
   mode = "full",
   reviewTier = "spot",
-  reviewerEffort = "high",
+  reviewerEffort = "max",
   reviewerInstructions = null,
   sessionId = null,
   systemPrompt = null,
@@ -600,10 +600,10 @@ export async function runDeepseekAgent({
   const effectiveExecutorEffort =
     effectiveReviewTier === "curve" ? "low" : reasoningEffort;
   const rawReviewerEffort =
-    typeof reviewerEffort === "string" ? reviewerEffort.trim().toLowerCase() : "high";
+    typeof reviewerEffort === "string" ? reviewerEffort.trim().toLowerCase() : "max";
   const effectiveReviewerEffort = VALID_REVIEWER_EFFORTS.has(rawReviewerEffort)
     ? rawReviewerEffort
-    : "high";
+    : "max";
   const reviewerAwaitTimeoutMs =
     effectiveReviewerEffort === "max" || effectiveReviewerEffort === "xhigh"
       ? REVIEWER_DEEP_AWAIT_TIMEOUT_MS

@@ -73,8 +73,8 @@ function captureScopedDiff(workspaceRoot, files = []) {
   return redacted;
 }
 
-export function buildEffortDisciplineRules(effort = "high") {
-  const level = String(effort || "high").trim().toLowerCase();
+export function buildEffortDisciplineRules(effort = "max") {
+  const level = String(effort || "max").trim().toLowerCase();
   if (level === "low" || level === "medium") {
     return [
       `Reasoning discipline (effort=${level} — fast tactical audit):`,
@@ -103,7 +103,7 @@ function buildReviewerSystemPrompt(
   workspaceRoot,
   maxSteps,
   reviewerInstructions = "",
-  effort = "high"
+  effort = "max"
 ) {
   const lines = [
     "You are a Layer-3 Independent Code & Visual Review Subagent (READ-ONLY) powered by DeepSeek V4.1 Flash 1214.",
@@ -177,8 +177,8 @@ export async function runReviewSubagent({
   model,
   fallbackModel,
   timeoutMs = 120000,
-  defaultMaxTokens = 16384,
-  effort = "high",
+  defaultMaxTokens = 32768,
+  effort = "max",
   reviewerInstructions = "",
   onUsage,
 }) {
@@ -188,7 +188,7 @@ export async function runReviewSubagent({
     String(effort || "").trim().toLowerCase()
   )
     ? String(effort).trim().toLowerCase()
-    : "high";
+    : "max";
   const isDeepEffort = normalizedEffort === "max" || normalizedEffort === "xhigh";
   const effortTokenCap = isDeepEffort ? 32768 : normalizedEffort === "low" ? 8192 : 16384;
   const effortTimeoutCap = isDeepEffort ? 180000 : normalizedEffort === "low" ? 90000 : 120000;

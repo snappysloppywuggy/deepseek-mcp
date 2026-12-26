@@ -6,7 +6,7 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 
 const root = document.getElementById("app");
-const app = new App({ name: "DeepSeek Live", version: "2.9.3" }, {});
+const app = new App({ name: "DeepSeek Live", version: "2.9.4" }, {});
 
 const SURFACE = window.__DS_SURFACE__ === "monitor" ? "monitor" : "inline";
 const IS_MONITOR = SURFACE === "monitor";
@@ -717,13 +717,14 @@ function render() {
       btn.appendChild(el("span", isRevErr ? "ag-verb ag-err" : "ag-verb", `Reviewer #${rev.num}`));
       btn.appendChild(el("span", "ag-file", rev.label || "diff audit"));
 
+      const revEffLabel = rev.effort || "max";
       const statusText = isRevRunning
-        ? `(${rev.effort || "high"}) · Reviewing...`
+        ? `(${revEffLabel}) · Reviewing...`
         : isRevErr
-          ? `(${rev.effort || "high"}) · Error`
+          ? `(${revEffLabel}) · Error`
           : hasIssues
-            ? `(${rev.effort || "high"}) · ${rev.issuesCount || 1} issue${(rev.issuesCount || 1) === 1 ? "" : "s"}`
-            : `(${rev.effort || "high"}) · Clean`;
+            ? `(${revEffLabel}) · ${rev.issuesCount || 1} issue${(rev.issuesCount || 1) === 1 ? "" : "s"}`
+            : `(${revEffLabel}) · Clean`;
       btn.appendChild(el("span", hasIssues ? "ag-del" : isRevRunning ? "ag-muted" : "ag-add", statusText));
 
       if (!isRevRunning && typeof rev.durationMs === "number" && rev.durationMs > 0) {
@@ -762,7 +763,7 @@ function render() {
   const toolCount = countAllTools(run);
   const changedCount = countChangedFiles(run);
   const u = run.usage || {};
-  const revEff = run.reviewerEffort || "high";
+  const revEff = run.reviewerEffort || "max";
   const tierLabel =
     run.reviewTier === "spot"
       ? `spot (${run.reasoningEffort || "high"}→${revEff})`

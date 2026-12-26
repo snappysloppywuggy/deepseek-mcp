@@ -1,14 +1,14 @@
-# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.3)
+# DeepSeek MCP for Antigravity (`Fireworks` MCP Server v2.9.4)
 
 Local MCP (`stdio`) server + interactive **MCP App Live UI** connecting Google Antigravity to **DeepSeek V4.1 Flash 1214 (Ultrafast)** on **Fireworks AI** over SSE streaming using your own API key.
 
 Designed to offload 100% of autonomous coding, multi-file repo audits, builds, tests, git workflows, and SSH/SCP deploys to DeepSeek while keeping your primary Antigravity model (e.g. Gemini Neon, Claude, etc.) focused on architecture, review, and creative UI/UX — with **~60–75% lower primary-model quota burn** in Single Model mode.
 
-## Key Features (`v2.9.3`)
+## Key Features (`v2.9.4`)
 
 - **3-Layer Looped Review (`Spot` & `Curve`) + Effort-Aware Anti-Loop Rules**: Built-in Layer-3 independent READ-ONLY Review Subagents (`reviewer.mjs`) with fresh context, auto-preloaded `git diff`, vision screenshot audit (`read_image`), effort-calibrated discipline (`low`/`medium`/`high`/`xhigh`/`max`), runtime duplicate-query & repetition-loop hardening, and an automatic final consolidation & fix pass before returning to the Planner:
-  - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (default `high`; override `reviewer_effort: "max"` for critical security/auth/financial audits with strict single-pass anti-loop guardrails).
-  - **`curve`**: Layer-2 Executor (`low`) + async Layer-3 Review Subagents (default `high`) for fast, lower-cost execution on well-pinpointed tasks.
+  - **`spot` (default in `full`/`edit`)**: Layer-2 Executor (`high`) + async Layer-3 Review Subagents (default **`max`** with strict single-pass anti-loop guardrails).
+  - **`curve`**: Layer-2 Executor (`low`) + async Layer-3 Review Subagents (default **`max`**) for fast, lower-cost execution on well-pinpointed tasks.
   - **`reviewer_instructions` & `system_prompt`**: Layer concise task-specific rules on top of default Executor and Reviewer guidelines.
 - **Autonomous Coding Agent (`Deepseek_MCP`)**: Workspace-bounded tool loop (`list_dir`, `find_files`, `grep_search`, `read_file`, `read_image`, `edit_file`, `write_file`, `delete_file`, `run_command`, plus async `spawn_reviewer`) with `full`, `edit`, and `read_only` modes and dependency-safe parallel wave batching (parallel read-only + disjoint-file edits, automatic barriers for same-file ops, `spawn_reviewer`, and `run_command`).
 - **Interactive MCP App Live UI (`ui://deepseek/live.html` & `ui://deepseek/monitor.html`)**:
@@ -64,7 +64,7 @@ Designed to offload 100% of autonomous coding, multi-file repo audits, builds, t
 | `FIREWORKS_FALLBACK_MODEL` | `accounts/fireworks/models/deepseek-v4p1-flash-1214` | Fallback model on HTTP `429`/`503`. |
 | `FIREWORKS_REASONING_EFFORT` | `high` | Default effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`). |
 | `FIREWORKS_REVIEW_TIER` | `spot` | Default Layer-3 review mode (`spot`, `curve`, or `off`). |
-| `FIREWORKS_REVIEWER_EFFORT` | `high` | Default Layer-3 reviewer effort (`low`, `medium`, `high`, `xhigh`, `max`). |
+| `FIREWORKS_REVIEWER_EFFORT` | `max` | Default Layer-3 reviewer effort (`low`, `medium`, `high`, `xhigh`, `max`). |
 | `FIREWORKS_MAX_TOKENS` | `32768` | Default completion cap (auto-floors to `65536` for `max`). |
 | `FIREWORKS_MAX_STEPS` | `100` | Default max tool-loop steps (cap `250`). |
 | `FIREWORKS_TIMEOUT_MS` | `180000` | Per-request API timeout in milliseconds. |

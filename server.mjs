@@ -52,10 +52,10 @@ const DEFAULT_REASONING_EFFORT = VALID_REASONING_EFFORTS.has(rawReasoningEffort)
 const rawReviewTier = (process.env.FIREWORKS_REVIEW_TIER || "spot").trim().toLowerCase();
 const DEFAULT_REVIEW_TIER = VALID_REVIEW_TIERS.has(rawReviewTier) ? rawReviewTier : "spot";
 
-const rawReviewerEffort = (process.env.FIREWORKS_REVIEWER_EFFORT || "high").trim().toLowerCase();
+const rawReviewerEffort = (process.env.FIREWORKS_REVIEWER_EFFORT || "max").trim().toLowerCase();
 const DEFAULT_REVIEWER_EFFORT = VALID_REVIEWER_EFFORTS.has(rawReviewerEffort)
   ? rawReviewerEffort
-  : "high";
+  : "max";
 
 const parsedMaxTokens = Number.parseInt(process.env.FIREWORKS_MAX_TOKENS || "32768", 10);
 const DEFAULT_MAX_TOKENS =
@@ -910,7 +910,7 @@ async function handleRequest(msg) {
           },
           serverInfo: {
             name: "fireworks-deepseek",
-            version: "2.9.3",
+            version: "2.9.4",
           },
           instructions:
             `Local MCP server wrapping Fireworks AI (${DEFAULT_MODEL}, fallback: ${FALLBACK_MODEL || "none"}, default reasoning_effort: ${DEFAULT_REASONING_EFFORT}, default max_tokens: ${DEFAULT_MAX_TOKENS}) over SSE streaming with cache affinity, output hardening, secret redaction, persistent sessions, atomic multi-edit, auto git diff --stat, live MCP App streaming UI (ui://deepseek/live.html), and combined Gemini+DeepSeek JSONL log auditing via inspect_fireworks_logs (lazy).`,
