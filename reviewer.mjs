@@ -124,6 +124,7 @@ function buildReviewerSystemPrompt(
     "Rules:",
     "- You are STRICTLY READ-ONLY. Never attempt to edit files or run shell commands.",
     "- Use the preloaded git diff below first; only call read_file / grep_search / read_image to verify callers, allowlists, surrounding context, or screenshots.",
+    "- Batch ALL independent read_file, grep_search, find_files, list_dir, and read_image calls into a SINGLE parallel tool-call turn whenever possible so the audit finishes in 1-2 steps.",
     "- Do NOT invent trivial style nitpicks. Only flag genuine CRITICAL, HIGH, or MEDIUM defects that affect correctness, security, layout, or acceptance criteria.",
     "- End with a crisp structured report starting with EXACTLY one of these lines:",
     "  VERDICT: CLEAN",
@@ -368,7 +369,7 @@ export async function runReviewSubagent({
 
         const attachedImages = [];
         let dupCount = 0;
-        for (const tc of toolCalls) {
+        const planned = toolCalls.map((tc) => {
           const tName = tc.function?.name || "";
           const rawArgs = tc.function?.arguments ?? "{}";
           let sigArgs = typeof rawArgs === "string" ? rawArgs.trim() : JSON.stringify(rawArgs || {});
@@ -390,23 +391,39 @@ export async function runReviewSubagent({
           const sig = `${tName}:${sigArgs}`;
           if (seenToolSigs.has(sig)) {
             dupCount += 1;
-            messages.push({
-              role: "tool",
-              tool_call_id: tc.id,
-              content:
-                "[Anti-loop] Duplicate read-only query already executed earlier in this review. Reuse the result already in context and move to the next check or emit your VERDICT now.",
-            });
-            continue;
+            return { tc, duplicate: true };
           }
           seenToolSigs.add(sig);
-          const execRes = await executeWorkspaceTool(tName, rawArgs, toolCtx);
+          return { tc, duplicate: false, tName, rawArgs };
+        });
+
+        const batchResults = await Promise.all(
+          planned.map(async (item) => {
+            if (item.duplicate) {
+              return {
+                tc: item.tc,
+                output:
+                  "[Anti-loop] Duplicate read-only query already executed earlier in this review. Reuse the result already in context and move to the next check or emit your VERDICT now.",
+                attachedImage: null,
+              };
+            }
+            const execRes = await executeWorkspaceTool(item.tName, item.rawArgs, toolCtx);
+            return {
+              tc: item.tc,
+              output: execRes.output,
+              attachedImage: execRes.attachedImage || null,
+            };
+          })
+        );
+
+        for (const item of batchResults) {
           messages.push({
             role: "tool",
-            tool_call_id: tc.id,
-            content: execRes.output,
+            tool_call_id: item.tc.id,
+            content: item.output,
           });
-          if (execRes.attachedImage) {
-            attachedImages.push(execRes.attachedImage);
+          if (item.attachedImage) {
+            attachedImages.push(item.attachedImage);
           }
         }
         if (dupCount === toolCalls.length) {

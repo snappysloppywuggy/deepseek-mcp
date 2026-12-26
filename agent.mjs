@@ -136,7 +136,7 @@ function buildAgentSystemPrompt(
     "2. Inspect the workspace using list_dir, find_files, grep_search, or read_file before editing—EXCEPT files/line ranges already provided under PRELOADED WORKSPACE CONTEXT below (use those directly; do NOT re-read already-preloaded line ranges).",
     "3. File tools stay strictly inside the workspace root. When the plan instructs shell/CLI commands (such as git, gh, ssh, scp, or VPS checks), pass key file paths directly to CLI binaries—NEVER read, dump, or print private keys (.pem), .env secrets, or API tokens to stdout.",
     "4. Make minimal, surgical edits that match existing conventions. When making multiple changes to the same file, batch them into ONE edit_file call using the atomic edits: [...] array instead of multiple separate edit_file calls. Do not modify test files or unrelated files unless explicitly instructed.",
-    "5. Batch independent read-only inspections in parallel tool calls to minimize round trips.",
+    "5. Batch independent tool calls in parallel within a single turn to minimize LLM round trips: group independent read-only inspections (read_file, grep_search, find_files, list_dir, read_image) together, and batch independent edit_file/write_file calls targeting different files together when their changes do not depend on each other's output. Never batch a call whose arguments depend on the output of another call in the same turn.",
     "6. In FULL mode, verify your changes with relevant commands/tests via run_command ONLY when the task involves code, builds, or tests. During debugging/iteration, run fast targeted tests (single file/test case) first, and run slow full test suites once at the end after fixes stabilize. Fix any failures before finishing. Before concluding, perform a quick regression self-audit: check `git diff --stat` (no unintended edits, leftover debug files, or accidental element/layout resizes), verify cross-file callers and backend route/CSP allowlists whenever adding new static assets or changing interfaces, and run any available UI/layout audit suite when modifying CSS/DOM.",
     "7. Prefer concrete action and verification over prolonged deliberation. Once you have enough evidence for the next tool call or fix, execute it immediately instead of re-evaluating already-verified facts. Keep reasoning focused and final responses concise.",
     "8. If the plan contradicts the actual codebase, hits a blocker, or requires an architectural decision not covered by the plan, do NOT guess or freelance—stop cleanly and report the exact mismatch/blocker so the Orchestrator can re-plan.",
@@ -166,6 +166,103 @@ function parseRawArgs(rawArgs) {
     }
   }
   return rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+}
+
+export function partitionToolCallsIntoWaves(toolCalls, workspaceRoot) {
+  const waves = [];
+  let currentWave = [];
+  let waveReadKeys = new Set();
+  let waveWriteKeys = new Set();
+  let waveHasMutation = false;
+  let waveHasDirScan = false;
+  let waveHasReviewer = false;
+
+  const flushWave = () => {
+    if (currentWave.length > 0) {
+      waves.push(currentWave);
+      currentWave = [];
+      waveReadKeys = new Set();
+      waveWriteKeys = new Set();
+      waveHasMutation = false;
+      waveHasDirScan = false;
+      waveHasReviewer = false;
+    }
+  };
+
+  const normalizeTargetKey = (rawPath) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) return "";
+    const resolved = path.resolve(workspaceRoot || process.cwd(), rawPath.trim());
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  };
+
+  for (let idx = 0; idx < toolCalls.length; idx += 1) {
+    const tc = toolCalls[idx];
+    const name = tc?.function?.name || "";
+    const args = parseRawArgs(tc?.function?.arguments);
+    const entry = { idx, tc };
+
+    const isMutation = name === "edit_file" || name === "write_file" || name === "delete_file";
+    const isDirScan = name === "grep_search" || name === "find_files" || name === "list_dir";
+    const isFileRead = name === "read_file" || name === "read_image";
+    const isReviewer = name === "spawn_reviewer";
+    const isFullBarrier = !isMutation && !isDirScan && !isFileRead && !isReviewer;
+
+    if (isFullBarrier) {
+      flushWave();
+      waves.push([entry]);
+      continue;
+    }
+
+    if (isReviewer) {
+      if (waveHasMutation) {
+        flushWave();
+      }
+      currentWave.push(entry);
+      waveHasReviewer = true;
+      continue;
+    }
+
+    if (isMutation) {
+      const targetKey = normalizeTargetKey(args.path);
+      if (
+        !targetKey ||
+        waveWriteKeys.has(targetKey) ||
+        waveReadKeys.has(targetKey) ||
+        waveHasDirScan ||
+        waveHasReviewer
+      ) {
+        flushWave();
+      }
+      currentWave.push(entry);
+      if (targetKey) {
+        waveWriteKeys.add(targetKey);
+      }
+      waveHasMutation = true;
+      continue;
+    }
+
+    if (isDirScan) {
+      if (waveHasMutation) {
+        flushWave();
+      }
+      currentWave.push(entry);
+      waveHasDirScan = true;
+      continue;
+    }
+
+    // Single-file read-only (read_file, read_image)
+    const targetKey = normalizeTargetKey(args.path);
+    if (targetKey && waveWriteKeys.has(targetKey)) {
+      flushWave();
+    }
+    currentWave.push(entry);
+    if (targetKey) {
+      waveReadKeys.add(targetKey);
+    }
+  }
+
+  flushWave();
+  return waves;
 }
 
 function shortBase(p) {
@@ -983,16 +1080,18 @@ export async function runDeepseekAgent({
           return { tc, name, rawArgs, summary, doneLabel, res: toolRes };
         };
 
-        const allReadOnly = toolCalls.every((tc) => isReadOnlyTool(tc?.function?.name));
-        const toolResults = allReadOnly
-          ? await Promise.all(toolCalls.map(execOne))
-          : await (async () => {
-              const sequential = [];
-              for (const tc of toolCalls) {
-                sequential.push(await execOne(tc));
-              }
-              return sequential;
-            })();
+        const waves = partitionToolCallsIntoWaves(toolCalls, workspaceRoot);
+        const toolResults = new Array(toolCalls.length);
+        for (const wave of waves) {
+          if (wave.length === 1) {
+            toolResults[wave[0].idx] = await execOne(wave[0].tc);
+          } else {
+            const waveRes = await Promise.all(wave.map((w) => execOne(w.tc)));
+            for (let wi = 0; wi < wave.length; wi += 1) {
+              toolResults[wave[wi].idx] = waveRes[wi];
+            }
+          }
+        }
 
         const attachedImages = [];
         for (let i = 0; i < toolResults.length; i += 1) {

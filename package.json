@@ -1,6 +1,6 @@
 {
   "name": "fireworks-mcp",
-  "version": "2.9.1",
+  "version": "2.9.2",
   "description": "Local MCP stdio server + Live MCP App UI for Fireworks AI (DeepSeek v4.1 Flash 1214)",
   "type": "module",
   "private": true,
